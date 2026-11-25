@@ -153,11 +153,11 @@ class TestSpanTraceCompatibility:
             self.span("lmcache.backend_info", 0, tier=tier, use_odirect=True),
             self.span("request", 5, dur_ms=900, model="m"),  # not a storage op: skipped
             self.span("lmcache.put", 100, tier=tier, chunk_hash=1, bytes=CHUNK),
-            self.span("io.write", 100, dur_ms=10, thread="w1", tier=tier, path="/c/a", bytes=CHUNK),
-            self.span("io.write", 102, dur_ms=10, thread="w2", tier=tier, path="/c/b", bytes=CHUNK),
+            self.span("lmcache.write_file", 100, dur_ms=10, thread="w1", tier=tier, path="/c/a", bytes=CHUNK),
+            self.span("lmcache.write_file", 102, dur_ms=10, thread="w2", tier=tier, path="/c/b", bytes=CHUNK),
             self.span("decode.step", 200, dur_ms=9, i=0),  # skipped
             self.span("lmcache.batched_get", 300, dur_ms=6, tier=tier, n=1, n_hit=1, bytes=CHUNK),
-            self.span("io.read", 300, dur_ms=5, thread="w3", tier=tier, path="/c/a", bytes=CHUNK),
+            self.span("lmcache.read_file", 300, dur_ms=5, thread="w3", tier=tier, path="/c/a", bytes=CHUNK),
             self.span("lmcache.evict", 400, dur_ms=1, tier=tier, chunk_hash=1, removed=True),
         ]
         p = tmp_path / "spans.jsonl"

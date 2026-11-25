@@ -79,13 +79,13 @@ class TestSpanTree:
 
     def test_explicit_parent_overrides_current(self, tracer):
         with spans.root("request", trace_id="t") as req:
-            with spans.span("kv.store") as store, spans.span("io.write", parent=store):
+            with spans.span("kv.store") as store, spans.span("lmcache.write_file", parent=store):
                 pass
             # a span parented explicitly to a non-current span
             with spans.span("other"), spans.span("late", parent=req):
                 pass
         by = by_name(read(tracer))
-        assert by["io.write"]["parent_id"] == by["kv.store"]["span_id"]
+        assert by["lmcache.write_file"]["parent_id"] == by["kv.store"]["span_id"]
         assert by["late"]["parent_id"] == by["request"]["span_id"]
 
 
@@ -108,7 +108,7 @@ class TestContextPropagation:
         # engines each have a "disk-read_0"); the kernel thread id tells
         # them apart, so every span carries it next to the name.
         def worker():
-            with spans.span("io.read"):
+            with spans.span("lmcache.read_file"):
                 pass
 
         with spans.root("request", trace_id="t"):
@@ -116,8 +116,8 @@ class TestContextPropagation:
 
         by = by_name(read(tracer))
         assert by["request"]["tid"] == threading.get_native_id()
-        assert isinstance(by["io.read"]["tid"], int)
-        assert by["io.read"]["tid"] not in (0, by["request"]["tid"])
+        assert isinstance(by["lmcache.read_file"]["tid"], int)
+        assert by["lmcache.read_file"]["tid"] not in (0, by["request"]["tid"])
 
     async def test_concurrent_requests_keep_separate_trees(self, tracer):
         async def handle(i: int) -> None:
@@ -143,7 +143,7 @@ class TestContextPropagation:
         def worker():
             parent = tracer.bound("chunk-key")
             assert parent is not None
-            with spans.span("io.write", parent=parent, bytes=16):
+            with spans.span("lmcache.write_file", parent=parent, bytes=16):
                 pass
             tracer.unbind("chunk-key")
 
@@ -151,8 +151,8 @@ class TestContextPropagation:
         t.start()
         t.join()
         by = by_name(read(tracer))
-        assert by["io.write"]["parent_id"] == by["kv.store"]["span_id"]
-        assert by["io.write"]["trace_id"] == "t"
+        assert by["lmcache.write_file"]["parent_id"] == by["kv.store"]["span_id"]
+        assert by["lmcache.write_file"]["trace_id"] == "t"
         assert tracer.bound("chunk-key") is None
 
 

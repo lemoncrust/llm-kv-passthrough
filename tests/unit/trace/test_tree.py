@@ -52,7 +52,7 @@ def request_records(trace_id, start, *, conversation=None, turn=None, previous=N
     ]
     if stored:
         recs.append(
-            span("io.write", f"{trace_id}-io", f"{trace_id}-put", trace_id, start + 40.0, 4.0, thread="disk", tier="LocalDiskBackend", bytes=16, path="/c/x")
+            span("lmcache.write_file", f"{trace_id}-io", f"{trace_id}-put", trace_id, start + 40.0, 4.0, thread="disk", tier="LocalDiskBackend", bytes=16, path="/c/x")
         )
     return recs
 
@@ -64,7 +64,7 @@ def sample_records():
     recs += request_records("a2", 400.0, conversation="convA", turn=1, previous="a1", stored=False)
     recs += request_records("solo", 300.0)
     # an unattributed write (binding missed): must survive as an orphan
-    recs.append(span("io.write", "stray", "missing-parent", "zz", 500.0, 2.0, thread="disk", tier="LocalDiskBackend"))
+    recs.append(span("lmcache.write_file", "stray", "missing-parent", "zz", 500.0, 2.0, thread="disk", tier="LocalDiskBackend"))
     return recs
 
 
@@ -89,7 +89,7 @@ class TestBuild:
         ]
         assert turn.stage("kv.lookup").child("lmcache.contains") is not None
         store = turn.stage("kv.store")
-        assert [n.name for n in store.walk()] == ["kv.store", "rank.store", "lmcache.put", "io.write"]
+        assert [n.name for n in store.walk()] == ["kv.store", "rank.store", "lmcache.put", "lmcache.write_file"]
         assert [s.attrs["i"] for s in turn.stage("decode").children] == [0, 1]
 
     def test_turn_helpers(self):
@@ -114,7 +114,7 @@ class TestBuild:
 
     def test_unattributed_spans_become_orphans(self):
         trace = build(sample_records())
-        assert [n.name for n in trace.orphans] == ["lmcache.backend_info", "io.write"]
+        assert [n.name for n in trace.orphans] == ["lmcache.backend_info", "lmcache.write_file"]
         assert trace.orphans[1].span_id == "stray"
 
     def test_non_span_records_are_ignored(self):
@@ -133,7 +133,7 @@ class TestBuild:
         req = conv_a["requests"][0]
         assert req["name"] == "request" and req["attrs"]["turn_index"] == 0
         assert [c["name"] for c in req["children"]][:2] == ["tokenize", "kv.lookup"]
-        assert data["orphans"][1]["name"] == "io.write"
+        assert data["orphans"][1]["name"] == "lmcache.write_file"
 
     def test_os_thread_id_round_trips_and_defaults_to_zero(self):
         # Pool thread names repeat across LMCache engines; the OS thread id

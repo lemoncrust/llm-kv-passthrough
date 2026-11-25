@@ -103,8 +103,8 @@ class TraceSummary:
 # analyzes. Other spans (request stages, decode steps, ...) are not storage
 # operations and are skipped.
 _SPAN_EVENTS: dict[str, tuple[str, str]] = {
-    "io.write": ("io", "write"),
-    "io.read": ("io", "read"),
+    "lmcache.write_file": ("io", "write"),
+    "lmcache.read_file": ("io", "read"),
     "lmcache.put": ("logical", "put"),
     "lmcache.get": ("logical", "get"),
     "lmcache.batched_get": ("logical", "get"),

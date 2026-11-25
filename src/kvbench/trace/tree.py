@@ -10,8 +10,9 @@ the request that caused it. This module rebuilds the trees for analysis:
         └── Turn (request)      conversation_id, ordered by turn_index
             └── Node tree       tokenize, kv.lookup, kv.retrieve [rank.retrieve
                                 [lmcache.block_map, lmcache.batched_get
-                                [io.read ...]]], prefill.compute, kv.store
-                                [rank.store [lmcache.put [io.write] ...]],
+                                [lmcache.read_file ...]]], prefill.compute,
+                                kv.store [rank.store [lmcache.put
+                                [lmcache.write_file] ...]],
                                 decode [decode.step ...], response.end
 
 Requests without a conversation id each form a single-turn conversation
@@ -130,8 +131,9 @@ class Turn:
         return dict(out)
 
     def io_ms(self, op: str) -> float:
-        """Summed duration of ``io.read`` / ``io.write`` spans under this request."""
-        return sum(n.dur_ms for n in self.root.find(f"io.{op}"))
+        """Summed duration of ``lmcache.read_file`` / ``lmcache.write_file``
+        spans under this request."""
+        return sum(n.dur_ms for n in self.root.find(f"lmcache.{op}_file"))
 
     def to_dict(self) -> dict[str, Any]:
         return self.root.to_dict()

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
 from kvbench.trace import spans
 from kvbench.trace.lmcache_hooks import install_lmcache_trace
+
+INSTANCE = "kvbench-r0"
 
 
 class FakeMemoryObj:
@@ -38,6 +44,9 @@ class FakeDiskBackend:
     def __init__(self) -> None:
         self.store: dict[str, FakeMemoryObj] = {}
         self.writer_threads: list[threading.Thread] = []
+        # the pool capacities LocalDiskBackend exposes; distinct so a swap shows
+        self.disk_worker = SimpleNamespace(executor=SimpleNamespace(max_workers=3))
+        self._read_thread_pool = SimpleNamespace(_max_workers=5)
 
     def _key_to_path(self, key) -> str:
         return f"/fake/{key.to_string()}.pt"
@@ -131,10 +140,37 @@ class FakeCPUBackend:
 FakeCPUBackend.__name__ = "LocalCPUBackend"
 
 
+class PooledDiskBackend(FakeDiskBackend):
+    """Reads dispatched like LocalDiskBackend's: on the calling thread, on the
+    read thread pool (blocking batch of 2+), or on the disk worker (non-blocking)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._read_thread_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="disk-read")
+
+    def _read(self, key):
+        obj = self.store.get(str(key))
+        if obj is not None:
+            self.read_file(key, obj.byte_array, self._key_to_path(key))
+        return obj
+
+    def get_blocking(self, key):
+        return self._read(key)
+
+    def batched_get_blocking(self, keys):
+        if len(keys) <= 1:
+            return [self.get_blocking(key) for key in keys]
+        return list(self._read_thread_pool.map(self._read, keys))
+
+    async def batched_get_non_blocking(self, lookup_id, keys, transfer_spec=None):  # noqa: ARG002
+        return await asyncio.to_thread(lambda: [self._read(key) for key in keys])
+
+
 class FakeStorageManager:
     def __init__(self, backends, block_mapping=None):
         self.storage_backends = backends
         self._block_mapping = block_mapping or {}
+        self.config = SimpleNamespace(max_local_disk_size=0.5)
 
     def get_block_mapping(self, chunk_infos):  # noqa: ARG002
         return self._block_mapping
@@ -160,26 +196,33 @@ def read(tracer):
 class TestInstall:
     def test_wraps_disk_backend_and_reports_it(self, tracer):
         disk = FakeDiskBackend()
-        wrapped = install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer)
+        wrapped = install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
         assert wrapped == ["LocalDiskBackend"]
         info = next(r for r in read(tracer) if r["name"] == "lmcache.backend_info")
         assert info["parent_id"] is None
         assert info["attrs"] == {
             "tier": "FakeDiskBackend",
             "backend_name": "LocalDiskBackend",
+            "instance_id": INSTANCE,
             "use_odirect": True,
             "os_disk_bs": 4096,
+            "max_local_disk_size_gb": 0.5,
+            "pools": [
+                {"pool_id": "kvbench-r0/LocalDiskBackend/disk_worker", "role": "disk_worker", "capacity": 3},
+                {"pool_id": "kvbench-r0/LocalDiskBackend/disk_read", "role": "disk_read", "capacity": 5},
+                {"pool_id": "kvbench-r0/LocalDiskBackend/inline", "role": "inline", "capacity": 1},
+            ],
         }
 
     def test_skips_cpu_backend(self, tracer):
-        wrapped = install_lmcache_trace(FakeEngine({"LocalCPUBackend": FakeCPUBackend()}), tracer)
+        wrapped = install_lmcache_trace(FakeEngine({"LocalCPUBackend": FakeCPUBackend()}), tracer, instance_id=INSTANCE)
         assert wrapped == []
         assert all(r["name"] != "lmcache.backend_info" for r in read(tracer))
 
     def test_cpu_backend_wrapped_when_enabled(self, tracer):
         cpu, disk = FakeCPUBackend(), FakeDiskBackend()
         engine = FakeEngine({"LocalCPUBackend": cpu, "LocalDiskBackend": disk})
-        wrapped = install_lmcache_trace(engine, tracer, trace_cpu_tier=True)
+        wrapped = install_lmcache_trace(engine, tracer, instance_id=INSTANCE, trace_cpu_tier=True)
         assert wrapped == ["LocalCPUBackend", "LocalDiskBackend"]
         infos = {
             r["attrs"]["tier"]: r["attrs"]
@@ -189,15 +232,16 @@ class TestInstall:
         assert infos["LocalCPUBackend"] == {
             "tier": "LocalCPUBackend",
             "backend_name": "LocalCPUBackend",
+            "instance_id": INSTANCE,
             "max_local_cpu_size_gb": 0.25,
         }
 
-        # write-through store: one put per tier for the same chunk, io.write only for disk
+        # write-through store: one put per tier for the same chunk, lmcache.write_file only for disk
         with spans.root("request", trace_id="owner"), spans.span("rank.store") as store:
             for backend in (cpu, disk):
                 backend.batched_submit_put_task([FakeKey(7)], [FakeMemoryObj(16)])
         disk.join_writers()
-        # lookup probes the CPU tier; a CPU-served retrieve is a get with no io.read;
+        # lookup probes the CPU tier; a CPU-served retrieve is a get with no lmcache.read_file;
         # then a CPU eviction (demotion) records the owner and leaves the disk copy alone
         with spans.root("request", trace_id="reader"), spans.span("kv.lookup"):
             assert cpu.contains(FakeKey(7)) is True
@@ -216,12 +260,12 @@ class TestInstall:
         (disk_put,) = by("lmcache.put", "FakeDiskBackend")
         assert cpu_put["parent_id"] == disk_put["parent_id"] == store.span_id
         assert cpu_put["attrs"]["chunk_hash"] == disk_put["attrs"]["chunk_hash"] == 7
-        assert len(by("io.write", "FakeDiskBackend")) == 1 and not by("io.write", "LocalCPUBackend")
+        assert len(by("lmcache.write_file", "FakeDiskBackend")) == 1 and not by("lmcache.write_file", "LocalCPUBackend")
         (probe,) = by("lmcache.contains", "LocalCPUBackend")
         assert probe["attrs"]["hit"] is True
         (get,) = by("lmcache.get", "LocalCPUBackend")
         assert get["attrs"]["hit"] is True and get["attrs"]["bytes"] == 16
-        assert not [r for r in recs if r["name"] == "io.read"]
+        assert not [r for r in recs if r["name"] == "lmcache.read_file"]
         (evict,) = by("lmcache.evict", "LocalCPUBackend")
         assert evict["trace_id"] == "evictor"
         assert evict["attrs"] == {
@@ -236,7 +280,7 @@ class TestInstall:
 
     def test_cpu_clear_at_shutdown_nests_its_removes(self, tracer):
         cpu = FakeCPUBackend()
-        install_lmcache_trace(FakeEngine({"LocalCPUBackend": cpu}), tracer, trace_cpu_tier=True)
+        install_lmcache_trace(FakeEngine({"LocalCPUBackend": cpu}), tracer, instance_id=INSTANCE, trace_cpu_tier=True)
         with spans.root("request", trace_id="owner"):
             cpu.batched_submit_put_task([FakeKey(1), FakeKey(2)], [FakeMemoryObj(8)] * 2)
         assert cpu.clear() == 512  # outside any request, as close() runs at shutdown
@@ -251,13 +295,13 @@ class TestInstall:
 
     def test_missing_surface_raises(self, tracer):
         with pytest.raises(RuntimeError, match="storage_backends"):
-            install_lmcache_trace(object(), tracer)
+            install_lmcache_trace(object(), tracer, instance_id=INSTANCE)
 
 
 class TestStorePath:
     def test_put_and_worker_thread_write_nest_under_the_store(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
 
         with spans.root("request", trace_id="t"), spans.span("rank.store") as store:
             disk.batched_submit_put_task([FakeKey(1), FakeKey(2)], [FakeMemoryObj(1024)] * 2)
@@ -265,7 +309,7 @@ class TestStorePath:
 
         recs = read(tracer)
         puts = [r for r in recs if r["name"] == "lmcache.put"]
-        writes = [r for r in recs if r["name"] == "io.write"]
+        writes = [r for r in recs if r["name"] == "lmcache.write_file"]
         assert len(puts) == 2 and len(writes) == 2
         assert all(p["parent_id"] == store.span_id for p in puts)
         assert [p["attrs"]["chunk_hash"] for p in puts] == [1, 2]
@@ -284,7 +328,7 @@ class TestStorePath:
 
     def test_eviction_records_victim_owner(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
         with spans.root("request", trace_id="owner"):
             disk.batched_submit_put_task([FakeKey(7)], [FakeMemoryObj(16)])
         disk.join_writers()
@@ -305,7 +349,7 @@ class TestStorePath:
 class TestReadPath:
     def test_lookup_contains_marks(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
         disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(8)])
         disk.join_writers()
         with spans.root("request", trace_id="t"), spans.span("kv.lookup") as lookup:
@@ -328,7 +372,7 @@ class TestReadPath:
         }
         disk = FakeDiskBackend()
         engine = FakeEngine({"LocalDiskBackend": disk}, block_mapping=mapping)
-        install_lmcache_trace(engine, tracer)
+        install_lmcache_trace(engine, tracer, instance_id=INSTANCE)
         disk.batched_submit_put_task([FakeKey(3)], [FakeMemoryObj(32)])
         disk.join_writers()
 
@@ -350,16 +394,274 @@ class TestReadPath:
 
         (bget,) = by_name["lmcache.batched_get"]
         assert bget["parent_id"] == retrieve.span_id
-        assert bget["attrs"] == {"tier": "FakeDiskBackend", "n": 2, "n_hit": 1, "bytes": 32}
+        assert bget["attrs"] == {"tier": "FakeDiskBackend", "n": 2, "blocking": True, "n_hit": 1, "bytes": 32}
         # the fake's batched_get calls get_blocking per key (one hit, one miss),
         # and the hit's disk read nests under its get
         gets = by_name["lmcache.get"]
         assert len(gets) == 2 and all(g["parent_id"] == bget["span_id"] for g in gets)
         assert sorted(g["attrs"]["hit"] for g in gets) == [False, True]
         hit = next(g for g in gets if g["attrs"]["hit"])
-        (read_span,) = by_name["io.read"]
+        (read_span,) = by_name["lmcache.read_file"]
         assert read_span["parent_id"] == hit["span_id"]
         assert read_span["thread"] == "lmcache-reader" and read_span["trace_id"] == "t"
         assert tracer.bound(("read", disk._key_to_path(FakeKey(3)))) is None  # consumed
         assert read_span["attrs"]["bytes"] == 32 and read_span["attrs"]["path"].endswith("@3.pt")
         assert tracer.counters[("io", "read", "FakeDiskBackend")] == [1, 32]
+
+
+class TestPools:
+    POOL = "kvbench-r0/LocalDiskBackend/"
+
+    def _stored(self, tracer, hashes, instance_id=INSTANCE):
+        disk = PooledDiskBackend()
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=instance_id)
+        disk.batched_submit_put_task([FakeKey(h) for h in hashes], [FakeMemoryObj(8)] * len(hashes))
+        disk.join_writers()
+        return disk
+
+    def test_each_read_and_write_names_the_pool_that_ran_it(self, tracer):
+        disk = self._stored(tracer, [1, 2, 3, 4, 5])
+        with spans.root("request", trace_id="single"), spans.span("rank.retrieve"):
+            disk.get_blocking(FakeKey(1))
+        with spans.root("request", trace_id="batch-of-one"), spans.span("rank.retrieve"):
+            disk.batched_get_blocking([FakeKey(2)])
+        with spans.root("request", trace_id="batch"), spans.span("rank.retrieve"):
+            disk.batched_get_blocking([FakeKey(3), FakeKey(4)])
+        with spans.root("request", trace_id="prefetch"):
+            asyncio.run(disk.batched_get_non_blocking("lookup", [FakeKey(5)]))
+
+        recs = read(tracer)
+        writes = [r for r in recs if r["name"] == "lmcache.write_file"]
+        assert len(writes) == 5 and {w["attrs"]["pool_id"] for w in writes} == {self.POOL + "disk_worker"}
+        reads = [r for r in recs if r["name"] == "lmcache.read_file"]
+        trace_to_pools = {}
+        for r in reads:
+            trace_to_pools.setdefault(r["trace_id"], []).append(r["attrs"]["pool_id"])
+        assert trace_to_pools == {
+            "single": [self.POOL + "inline"],
+            "batch-of-one": [self.POOL + "inline"],
+            "batch": [self.POOL + "disk_read"] * 2,
+            "prefetch": [self.POOL + "disk_worker"],
+        }
+        # the fake really dispatched: the batch read on the read pool, the single get on the caller
+        assert all(r["thread"].startswith("disk-read") for r in reads if r["trace_id"] == "batch")
+        assert next(r for r in reads if r["trace_id"] == "single")["thread"] == threading.current_thread().name
+
+    def test_engines_whose_threads_share_names_get_distinct_pools(self, tracer):
+        disks = [self._stored(tracer, [1, 2], instance_id=f"kvbench-r{rank}") for rank in (0, 1)]
+        for disk in disks:
+            with spans.root("request", trace_id="t"), spans.span("rank.retrieve"):
+                disk.batched_get_blocking([FakeKey(1), FakeKey(2)])
+
+        recs = read(tracer)
+        infos = [r["attrs"] for r in recs if r["name"] == "lmcache.backend_info"]
+        assert [i["instance_id"] for i in infos] == ["kvbench-r0", "kvbench-r1"]
+        pool_ids = [p["pool_id"] for i in infos for p in i["pools"]]
+        assert len(pool_ids) == len(set(pool_ids)) == 6
+        reads = [r for r in recs if r["name"] == "lmcache.read_file"]
+        assert {r["thread"] for r in reads[:2]} & {r["thread"] for r in reads[2:]}  # same thread names
+        assert [r["attrs"]["pool_id"] for r in reads] == [
+            "kvbench-r0/LocalDiskBackend/disk_read"
+        ] * 2 + ["kvbench-r1/LocalDiskBackend/disk_read"] * 2
+
+    def test_read_no_get_requested_has_no_pool(self, tracer):
+        disk = self._stored(tracer, [1])
+        disk.read_file(FakeKey(1), bytearray(8), disk._key_to_path(FakeKey(1)))
+        (rf,) = [r for r in read(tracer) if r["name"] == "lmcache.read_file"]
+        assert "pool_id" not in rf["attrs"]
+
+    def test_missing_pool_surface_raises(self, tracer):
+        disk = FakeDiskBackend()
+        del disk._read_thread_pool
+        with pytest.raises(RuntimeError, match="I/O pools of disk backend LocalDiskBackend"):
+            install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+
+
+class RealFileDiskBackend(FakeDiskBackend):
+    """write_file / read_file shaped like LocalDiskBackend's, on real files.
+
+    ``use_odirect`` picks the fd path (os.open / os.write / os.fdopen); the
+    O_DIRECT flag itself is left out since tmpfs rejects it.
+    """
+
+    def __init__(self, root, *, use_odirect: bool) -> None:
+        super().__init__()
+        self.root = root
+        self.use_odirect = use_odirect
+
+    def _key_to_path(self, key) -> str:
+        return str(self.root / f"{key.to_string()}.pt")
+
+    def write_file(self, buffer, path):
+        if not self.use_odirect:
+            with open(path, "wb") as f:
+                f.write(buffer)
+        else:
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o644)
+            os.write(fd, buffer)
+            os.close(fd)
+
+    def read_file(self, key, buffer, path):  # noqa: ARG002
+        if not self.use_odirect:
+            with open(path, "rb") as f:
+                f.readinto(buffer)
+        else:
+            fd = os.open(path, os.O_RDONLY)
+            with os.fdopen(fd, "rb", buffering=0) as fdo:
+                fdo.readinto(buffer)
+
+    delete_func = "remove"  # the os function that deletes a chunk file, looked up at call time
+
+    def remove(self, key, force=True):  # noqa: ARG002
+        # like LocalDiskBackend.remove: drop the entry, then delete the file inline
+        if self.store.pop(str(key), None) is None:
+            return False
+        getattr(os, self.delete_func)(self._key_to_path(key))
+        return True
+
+
+class TestFsCalls:
+    def _store_and_read(self, tracer, tmp_path, *, use_odirect):
+        disk = RealFileDiskBackend(tmp_path, use_odirect=use_odirect)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        with spans.root("request", trace_id="t"), spans.span("rank.store"):
+            disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
+        disk.join_writers()
+        with spans.root("request", trace_id="t"), spans.span("rank.retrieve"):
+            assert disk.get_blocking(FakeKey(1)) is not None
+        recs = read(tracer)
+        (wf,) = [r for r in recs if r["name"] == "lmcache.write_file"]
+        (rf,) = [r for r in recs if r["name"] == "lmcache.read_file"]
+
+        def children(parent):
+            kids = sorted((r for r in recs if r["parent_id"] == parent["span_id"]), key=lambda r: r["start_ms"])
+            return [(r["name"], r["attrs"]) for r in kids]
+
+        return children(wf), children(rf), recs
+
+    def test_buffered_path(self, tracer, tmp_path):
+        writes, reads, _ = self._store_and_read(tracer, tmp_path, use_odirect=False)
+        path = str(tmp_path / "model@1@0@1.pt")
+        wfd, rfd = writes[0][1]["fd"], reads[0][1]["fd"]
+        assert isinstance(wfd, int) and isinstance(rfd, int)
+        assert writes == [
+            ("fs.open", {"func": "open", "mode": "wb", "path": path, "fd": wfd}),
+            ("fs.write", {"func": "file.write", "fd": wfd, "bytes": 64}),
+            ("fs.close", {"func": "file.close", "fd": wfd}),
+        ]
+        assert reads == [
+            ("fs.open", {"func": "open", "mode": "rb", "path": path, "fd": rfd}),
+            ("fs.readinto", {"func": "file.readinto", "fd": rfd, "bytes": 64}),
+            ("fs.close", {"func": "file.close", "fd": rfd}),
+        ]
+
+    def test_fd_path(self, tracer, tmp_path):
+        writes, reads, _ = self._store_and_read(tracer, tmp_path, use_odirect=True)
+        assert [n for n, _ in writes] == ["fs.open", "fs.write", "fs.close"]
+        open_attrs, write_attrs, close_attrs = (a for _, a in writes)
+        assert open_attrs["func"] == "os.open" and open_attrs["flags"] == os.O_CREAT | os.O_WRONLY
+        assert write_attrs == {"func": "os.write", "fd": open_attrs["fd"], "bytes": 64}
+        assert close_attrs == {"func": "os.close", "fd": open_attrs["fd"]}
+        # os.fdopen wraps the fd through io.open, recorded as a second fs.open
+        assert [(n, a["func"]) for n, a in reads] == [
+            ("fs.open", "os.open"), ("fs.open", "os.fdopen"), ("fs.readinto", "file.readinto"), ("fs.close", "file.close"),
+        ]
+        fd = reads[0][1]["fd"]
+        assert all(a["fd"] == fd for _, a in reads) and reads[2][1]["bytes"] == 64
+
+    def test_close_after_explicit_close_records_no_fd(self, tracer, tmp_path):
+        disk = RealFileDiskBackend(tmp_path, use_odirect=False)
+
+        def write_file(buffer, path):
+            with open(path, "wb") as f:
+                f.write(buffer)
+                f.close()  # the `with` exit then closes an already-closed file
+
+        disk.write_file = write_file
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        with spans.root("request", trace_id="t"), spans.span("rank.store"):
+            disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
+        disk.join_writers()
+        closes = [r["attrs"] for r in read(tracer) if r["name"] == "fs.close"]
+        assert len(closes) == 2 and "fd" in closes[0] and "fd" not in closes[1]
+
+    @pytest.mark.parametrize("delete_func", ["remove", "unlink"])
+    def test_disk_eviction_records_one_unlink_of_the_written_file(self, tracer, tmp_path, delete_func):
+        disk = RealFileDiskBackend(tmp_path, use_odirect=True)
+        disk.delete_func = delete_func
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        with spans.root("request", trace_id="owner"), spans.span("rank.store"):
+            disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
+        disk.join_writers()
+        path = tmp_path / "model@1@0@1.pt"
+        assert path.exists()
+        with spans.root("request", trace_id="evictor"), spans.span("rank.store"):
+            assert disk.remove(FakeKey(1)) is True
+        assert not path.exists()
+
+        recs = read(tracer)
+        (wf,) = [r for r in recs if r["name"] == "lmcache.write_file"]
+        (evict,) = [r for r in recs if r["name"] == "lmcache.evict"]
+        (unlink,) = [r for r in recs if r["name"] == "fs.unlink"]
+        assert unlink["attrs"] == {"func": f"os.{delete_func}", "path": str(path)}
+        assert unlink["attrs"]["path"] == wf["attrs"]["path"]
+        assert unlink["parent_id"] == evict["span_id"] and unlink["trace_id"] == "evictor"
+        assert unlink["thread"] == evict["thread"]
+        assert evict["start_ms"] <= unlink["start_ms"]
+        assert unlink["start_ms"] + unlink["dur_ms"] <= evict["start_ms"] + evict["dur_ms"]
+        assert evict["attrs"] == {
+            "tier": "RealFileDiskBackend",
+            "chunk_hash": 1,
+            "removed": True,
+            "owner_trace_id": "owner",
+        }
+
+    def test_failed_deletion_keeps_its_error(self, tracer, tmp_path):
+        disk = RealFileDiskBackend(tmp_path, use_odirect=True)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
+        disk.join_writers()
+        path = tmp_path / "model@1@0@1.pt"
+        os.remove(path)  # the file is gone before LMCache deletes it
+        with spans.root("request", trace_id="t"), spans.span("rank.store"), pytest.raises(FileNotFoundError):
+            disk.remove(FakeKey(1))
+
+        recs = read(tracer)
+        (unlink,) = [r for r in recs if r["name"] == "fs.unlink"]
+        assert unlink["attrs"]["path"] == str(path) and unlink["attrs"]["error"] == "FileNotFoundError"
+        (evict,) = [r for r in recs if r["name"] == "lmcache.evict"]
+        assert evict["attrs"]["error"] == "FileNotFoundError" and "removed" not in evict["attrs"]
+
+    def test_deletes_outside_a_disk_evict_are_not_recorded(self, tracer, tmp_path):
+        cpu = FakeCPUBackend()
+        doomed = tmp_path / "cpu-tier-file"
+
+        def cpu_remove(key, force=True):  # noqa: ARG001
+            # a CPU-tier evict holds no file; one that deleted a file is still not a disk deletion
+            doomed.write_bytes(b"x")
+            os.remove(doomed)
+            return True
+
+        cpu.remove = cpu_remove
+        disk = RealFileDiskBackend(tmp_path, use_odirect=False)
+        install_lmcache_trace(
+            FakeEngine({"LocalCPUBackend": cpu, "LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, trace_cpu_tier=True
+        )
+        with spans.root("request", trace_id="t"), spans.span("rank.store"):
+            for func in (os.remove, os.unlink):
+                (tmp_path / "x").write_bytes(b"x")
+                func(tmp_path / "x")
+            assert cpu.remove(FakeKey(1)) is True
+        recs = read(tracer)
+        assert [r["attrs"]["tier"] for r in recs if r["name"] == "lmcache.evict"] == ["LocalCPUBackend"]
+        assert not [r for r in recs if r["name"] == "fs.unlink"]
+
+    def test_calls_outside_file_spans_are_not_recorded(self, tracer, tmp_path):
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": FakeDiskBackend()}), tracer, instance_id=INSTANCE)
+        with spans.root("request", trace_id="t"), spans.span("rank.store"):
+            with open(tmp_path / "x", "wb") as f:
+                f.write(b"abc")
+            fd = os.open(tmp_path / "x", os.O_RDONLY)
+            os.close(fd)
+        assert type(f).__name__ != "_TracedFile"
+        assert not [r for r in read(tracer) if r["name"].startswith("fs.")]

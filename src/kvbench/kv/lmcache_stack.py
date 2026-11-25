@@ -174,7 +174,9 @@ class LMCacheStack(KVStack):
             if self._tracer is not None:
                 from kvbench.trace.lmcache_hooks import install_lmcache_trace
 
-                wrapped = install_lmcache_trace(engine, self._tracer, trace_cpu_tier=self.trace_cpu_tier)
+                wrapped = install_lmcache_trace(
+                    engine, self._tracer, instance_id=rank_instance, trace_cpu_tier=self.trace_cpu_tier
+                )
                 logger.info(
                     f"KV trace enabled for rank {rank} -> {self.trace_file} "
                     f"(backends: {wrapped})"
