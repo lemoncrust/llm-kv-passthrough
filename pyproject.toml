@@ -43,7 +43,7 @@ dependencies = [
 # The KV management stack. Required to run servers; optional so tooling and
 # unit tests install without torch. Runs CPU-only — no GPU required.
 lmcache = [
-    "lmcache~=0.5.1",
+    "lmcache==0.5.6",
 ]
 dev = [
     "pytest>=8.0.0",
