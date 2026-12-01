@@ -113,6 +113,7 @@ class Tracer:
         self._wall0 = time.time()
         self.counters: dict[tuple[str, str, str], list[int]] = defaultdict(lambda: [0, 0])
         self._bindings: dict[Any, Span] = {}
+        self._queued: dict[Any, list[Span]] = {}
         self._closed = False
         self._unflushed = 0
         self._last_flush = time.monotonic()
@@ -197,6 +198,37 @@ class Tracer:
     def unbind(self, key: Any) -> Span | None:
         with self._lock:
             return self._bindings.pop(key, None)
+
+    def bind_queued(self, key: Any, span: Span) -> None:
+        """Like bind, but several spans can wait on the same ``key``.
+
+        For work that concurrent requests can each ask for under one key (two
+        requests reading the same chunk file at once): each gets its own
+        binding instead of the later one replacing the earlier. Within one
+        request (same trace) a new binding still replaces its open one, so a
+        nested step that rebinds the key (a get inside a batched get) wins.
+        """
+        with self._lock:
+            waiting = [s for s in self._queued.get(key, []) if s.ended or s.trace_id != span.trace_id]
+            waiting.append(span)
+            self._queued[key] = waiting
+
+    def unbind_queued(self, key: Any) -> Span | None:
+        """Take the oldest span bound to ``key`` that is still open.
+
+        The requester waits for its work, so its span is open while the work
+        runs; a binding whose span already ended (its work never ran) is
+        skipped, unless no open one is left.
+        """
+        with self._lock:
+            waiting = self._queued.get(key)
+            if not waiting:
+                return None
+            index = next((i for i, span in enumerate(waiting) if not span.ended), 0)
+            span = waiting.pop(index)
+            if not waiting:
+                del self._queued[key]
+            return span
 
     # -- counters (Prometheus) --------------------------------------------------
 

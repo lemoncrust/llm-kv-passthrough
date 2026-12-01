@@ -189,7 +189,7 @@ def _bind_reads(backend: Any, tracer: Tracer, keys: Any, parent: Any) -> None:
     for key in keys:
         path = _target_path(backend, key)
         if path is not None:
-            tracer.bind(("read", path), parent)
+            tracer.bind_queued(("read", path), parent)
 
 
 def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
@@ -374,7 +374,7 @@ def _wrap_disk_io(backend: Any, tier: str, tracer: Tracer, role_to_pool_id: dict
         return result
 
     def traced_read_file(key, buffer, path, *args, **kwargs):  # type: ignore[no-untyped-def]
-        parent = tracer.unbind(("read", str(path)))
+        parent = tracer.unbind_queued(("read", str(path)))
         role = _read_pool_role(parent)
         pool = {"pool_id": role_to_pool_id[role]} if role is not None else {}
         with spans.span(
