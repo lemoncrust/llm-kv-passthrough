@@ -105,6 +105,35 @@ class TestStoreAdmissions:
         assert manager.storage_backends["disk"].held == [2]
         assert admissions.satisfied(1) and admissions.satisfied(2)
 
+    def test_a_write_that_finishes_during_the_check_still_counts_as_admitted(self):
+        class FinishingBackend(Backend):
+            """Its write of each put finishes right after any one check, as LMCache's does: the key is
+            published first, then its pending entry is dropped."""
+
+            def submit_put_task(self, key, memory_obj):  # noqa: ARG002
+                self.in_flight.add(key.chunk_hash)
+
+            def _finish(self, chunk_hash):
+                if chunk_hash in self.in_flight:
+                    self.held.append(chunk_hash)
+                    self.in_flight.discard(chunk_hash)
+
+            def contains(self, key, pin=False):
+                answer = super().contains(key, pin)
+                self._finish(key.chunk_hash)
+                return answer
+
+            def exists_in_put_tasks(self, key):
+                answer = super().exists_in_put_tasks(key)
+                self._finish(key.chunk_hash)
+                return answer
+
+        manager = installed(disk=FinishingBackend())
+        with recording_store_admissions() as admissions:
+            manager.batched_put([Key(1)])
+        assert manager.storage_backends["disk"].held == [1]
+        assert admissions.satisfied(1)
+
     def test_puts_outside_a_recording_record_nothing(self):
         manager = installed(disk=Backend())
         manager.batched_put([Key(1)])  # e.g. a promotion during a retrieve

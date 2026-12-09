@@ -19,9 +19,8 @@ id (``threading.get_native_id()``) and tells such threads apart.
 The current span travels in a ContextVar, so nested calls — including work
 moved off the event loop with asyncio.to_thread, which copies the caller's
 context — attach as children without any plumbing. Jobs LMCache runs on its
-disk pools get the submitter's context from the LMCache hooks; a disk write
-is attached to the put that scheduled it explicitly, through
-Tracer.bind()/bound().
+disk pools get the submitter's context from the LMCache hooks, so a disk
+read or write nests under the get or put that handed it over.
 
 With no tracer installed every entry point is a cheap no-op yielding
 NULL_SPAN, so instrumented code needs no `if tracing:` guards.
@@ -287,6 +286,21 @@ def get_tracer() -> Tracer | None:
 def current() -> Span | None:
     """The span the calling code is executing under, if any."""
     return _current.get()
+
+
+@contextmanager
+def current_as(sp: Span) -> Iterator[None]:
+    """Make an existing span current for the block without ending it.
+
+    What the block does, or hands to another thread with its context, nests
+    under the span.
+    """
+    previous = _current.get()
+    _current.set(sp)
+    try:
+        yield
+    finally:
+        _current.set(previous)
 
 
 @contextmanager

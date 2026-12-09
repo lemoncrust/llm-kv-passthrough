@@ -362,6 +362,55 @@ class TestTraceBatchOutcomes:
         }
 
 
+class TestFailedStart:
+    """A start that fails part way leaves nothing behind (tp=2)."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_start_destroys_its_engines_and_a_retry_hooks_fresh_ones(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        from lmcache.v1.cache_engine import LMCacheEngineBuilder
+
+        from kvbench.kv import lmcache_stack
+        from kvbench.trace import spans
+
+        instance_id = f"kvbench-test-{uuid.uuid4().hex[:8]}"
+        stack = LMCacheStack(
+            model_profile="llama-3.1-8b",
+            instance_id=instance_id,
+            config_file=write_lmcache_config(tmp_path),
+            trace_file=tmp_path / "spans.jsonl",
+            tp_size=2,
+        )
+        install = lmcache_stack.install_lmcache_trace
+
+        def install_failing_on_rank_1(engine, tracer, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs["rank"] == 1:
+                raise RuntimeError("install failed")
+            return install(engine, tracer, **kwargs)
+
+        monkeypatch.setattr(lmcache_stack, "install_lmcache_trace", install_failing_on_rank_1)
+        with pytest.raises(RuntimeError, match="install failed"):
+            await stack.start()
+        rank_instances = [f"{instance_id}-r{rank}" for rank in range(2)]
+        assert not [i for i in rank_instances if LMCacheEngineBuilder.get(i) is not None]
+        assert spans.get_tracer() is None  # the tracer the stack installed is gone
+
+        monkeypatch.setattr(lmcache_stack, "install_lmcache_trace", install)
+        await stack.start()
+        try:
+            await stack.store(list(range(256)))
+            stack.trace_recorder.flush()
+            records = [json.loads(line) for line in stack.trace_recorder.path.read_text().splitlines()]
+        finally:
+            await stack.close()
+        # one chunk, one disk tier per rank: one put each, so no engine was hooked twice
+        puts = [r["attrs"]["rank"] for r in records if r["name"] == "lmcache.put"]
+        assert sorted(puts) == [0, 1]
+
+
 class TestFactory:
     """The factory builds a real LMCache stack from KV-Bench config."""
 

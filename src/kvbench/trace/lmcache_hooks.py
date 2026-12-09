@@ -79,13 +79,13 @@ object). Reading those spans:
 
 Spans nest under whatever request step is current on the calling thread
 (contains under rank.lookup, block_map/get under rank.retrieve, put and
-evict under rank.store). The file I/O itself runs on LMCache's own worker
-threads, which carry no context: at put submission (and at get time) each
-chunk's file path is bound to the put/get span, and the write_file /
-read_file hooks look it up, so ``lmcache.write_file`` lands under the
-``lmcache.put`` that scheduled it and ``lmcache.read_file`` under the get
-that requested it.
-Evictions record the trace that stored the victim (``owner_trace_id``).
+evict under rank.store). The file I/O itself runs on LMCache's own pools,
+whose threads carry no request context: the jobs a disk backend hands its
+read pool and its disk worker run in a copy of the submitter's context, so
+``lmcache.write_file`` lands under the ``lmcache.put`` that scheduled it and
+``lmcache.read_file`` under the get that requested it.
+Evictions record the trace that stored the victim (``owner_trace_id``):
+the last put of that chunk on the same backend and rank.
 
 Coupled to lmcache.v1 internals (version pinned in pyproject);
 install_lmcache_trace() fails loudly if the expected surface is missing.
@@ -125,8 +125,22 @@ def install_lmcache_trace(
         RuntimeError: If the engine does not expose the expected
             storage_manager/storage_backends surface, a CPU or disk
             backend does not expose its capacity or pools, or the surface
-            store and lookup outcomes are observed on is missing.
+            store and lookup outcomes are observed on is missing, or the
+            engine is layerwise.
     """
+    use_layerwise = getattr(engine, "use_layerwise", None)
+    if use_layerwise is None:
+        raise RuntimeError(
+            "Cannot install KV trace hooks: LMCache engine has no use_layerwise "
+            "(lmcache internals changed?)"
+        )
+    if use_layerwise:
+        # A layerwise engine probes and stores each layer of a chunk on its
+        # own: outcomes recorded per chunk would be wrong.
+        raise RuntimeError(
+            "Cannot trace a layerwise LMCache engine (use_layerwise): "
+            "outcomes are recorded per chunk"
+        )
     storage_manager = getattr(engine, "storage_manager", None)
     backends = getattr(storage_manager, "storage_backends", None)
     if not backends:
@@ -192,15 +206,19 @@ def _obj_size(memory_obj: Any) -> int | None:
         return None
 
 
-def _target_path(backend: Any, key: Any) -> str | None:
-    """The file a disk backend will write ``key`` to, if it can tell us."""
-    key_to_path = getattr(backend, "_key_to_path", None)
-    if key_to_path is None:
-        return None
-    try:
-        return str(key_to_path(key))
-    except Exception:
-        return None
+def _owner_key(tier_attrs: dict[str, Any], chunk_hash: Any) -> tuple[Any, ...]:
+    """The binding of the put that stored a chunk on one backend of one rank.
+
+    The rank is part of it because a chunk hash is the same on every rank.
+    """
+    return ("owner", tier_attrs["backend_name"], tier_attrs["rank"], chunk_hash)
+
+
+# The lmcache.put marks of the batched put in progress in this context, by
+# id() of their key, so the submission of each chunk can make its put current.
+_put_by_key_id: contextvars.ContextVar[dict[int, Any] | None] = contextvars.ContextVar(
+    "kvbench_put_by_key_id", default=None
+)
 
 
 def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> None:
@@ -212,19 +230,20 @@ def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> N
     orig_remove = backend.remove
 
     def traced_batched_submit_put_task(keys, memory_objs, *args, **kwargs):  # type: ignore[no-untyped-def]
+        key_id_to_put = {}
         for key, obj in zip(keys, memory_objs, strict=False):
             size = _obj_size(obj)
             chunk_hash = _chunk_hash(key)
             put = tracer.mark("lmcache.put", **tier_attrs, chunk_hash=chunk_hash, bytes=size)
             tracer.count("logical", "put", tier, size)
-            # The write happens later on an LMCache worker thread; let it
-            # find this put by the path it will write, and let a future
-            # eviction find who stored the chunk.
-            path = _target_path(backend, key)
-            if path is not None:
-                tracer.bind(("write", path), put)
-            tracer.bind(("owner", tier, chunk_hash), put)
-        return orig_put(keys, memory_objs, *args, **kwargs)
+            key_id_to_put[id(key)] = put
+            # let a future eviction find who stored the chunk
+            tracer.bind(_owner_key(tier_attrs, chunk_hash), put)
+        token = _put_by_key_id.set(key_id_to_put)
+        try:
+            return orig_put(keys, memory_objs, *args, **kwargs)
+        finally:
+            _put_by_key_id.reset(token)
 
     def traced_get_blocking(key, *args, **kwargs):  # type: ignore[no-untyped-def]
         with spans.span("lmcache.get", **tier_attrs, chunk_hash=_chunk_hash(key)) as sp:
@@ -242,7 +261,7 @@ def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> N
 
     def traced_remove(key, *args, **kwargs):  # type: ignore[no-untyped-def]
         chunk_hash = _chunk_hash(key)
-        owner = tracer.unbind(("owner", tier, chunk_hash))
+        owner = tracer.unbind(_owner_key(tier_attrs, chunk_hash))
         with spans.span("lmcache.evict", **tier_attrs, chunk_hash=chunk_hash) as sp:
             result = orig_remove(key, *args, **kwargs)
             sp.set(removed=bool(result))
@@ -399,15 +418,14 @@ def _wrap_disk_io(
     _UNLINK_TIERS.add(tier)
 
     def traced_write_file(buffer, path, *args, **kwargs):  # type: ignore[no-untyped-def]
-        # Runs on an LMCache worker thread: no request context here, so
-        # attach to the put that scheduled this path (falls back to the
-        # current span, or a root of its own).
-        parent = tracer.unbind(("write", str(path)))
-        # The put that scheduled the write knows its chunk; the call does not.
-        chunk = {"chunk_hash": parent.attrs["chunk_hash"]} if parent is not None else {}
+        # The put that scheduled the write is the current span
+        # (_run_jobs_in_submitter_context); it knows the chunk, the call does not.
+        parent = spans.current()
+        put = parent if parent is not None and parent.name == "lmcache.put" else None
+        chunk = {"chunk_hash": put.attrs["chunk_hash"]} if put is not None else {}
         with spans.span(
             "lmcache.write_file",
-            parent=parent if parent is not None else spans.current(),
+            parent=parent,
             **tier_attrs,
             **chunk,
             path=str(path),
@@ -445,17 +463,21 @@ def _wrap_disk_io(
 def _run_jobs_in_submitter_context(backend: Any, backend_name: str) -> None:
     """Run every job of the disk backend's two pools in a copy of the submitting thread's context.
 
-    So the span current where LMCache hands a read (or write) to a pool is current again where the job
-    runs: a read nests under the get that waited for it, even when two requests read one chunk file at
-    the same time. The read thread pool's map() calls submit() per item;
-    the disk worker's jobs run under long-lived worker coroutines, whose own context asyncio.to_thread
-    would copy instead.
+    So the span current where LMCache hands a read or a write to a pool is
+    current again where the job runs: a read nests under the get that waited
+    for it and a write under its put, even when two requests read or write
+    one chunk file at the same time. The read thread pool's map() calls
+    submit() per item. The disk worker's submit_task() is captured when
+    called, not when its coroutine runs: a put calls it on the request thread
+    and runs the coroutine on LMCache's event loop thread, whose context is
+    not the request's. Each chunk's put is current while it is submitted.
     """
     try:
         read_pool = backend._read_thread_pool
-        worker_executor = backend.disk_worker.executor
+        disk_worker = backend.disk_worker
         orig_submit = read_pool.submit
-        orig_submit_job = worker_executor.submit_job
+        orig_submit_task = disk_worker.submit_task
+        orig_submit_put_task = backend.submit_put_task
     except AttributeError as e:
         raise RuntimeError(
             f"Cannot carry request context into the pools of disk backend {backend_name}: {e} "
@@ -465,11 +487,20 @@ def _run_jobs_in_submitter_context(backend: Any, backend_name: str) -> None:
     def submit_in_context(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def]
         return orig_submit(contextvars.copy_context().run, fn, *args, **kwargs)
 
-    async def submit_job_in_context(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
-        return await orig_submit_job(contextvars.copy_context().run, fn, *args, **kwargs)
+    def submit_task_in_context(task_type, task, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return orig_submit_task(task_type, contextvars.copy_context().run, task, *args, **kwargs)
+
+    def submit_put_task_under_its_put(key, *args, **kwargs):  # type: ignore[no-untyped-def]
+        key_id_to_put = _put_by_key_id.get()
+        put = key_id_to_put.get(id(key)) if key_id_to_put is not None else None
+        if put is None:  # not from a traced batched put
+            return orig_submit_put_task(key, *args, **kwargs)
+        with spans.current_as(put):
+            return orig_submit_put_task(key, *args, **kwargs)
 
     read_pool.submit = submit_in_context
-    worker_executor.submit_job = submit_job_in_context
+    disk_worker.submit_task = submit_task_in_context
+    backend.submit_put_task = submit_put_task_under_its_put
 
 
 # --- Filesystem calls under write_file / read_file / evict ------------------

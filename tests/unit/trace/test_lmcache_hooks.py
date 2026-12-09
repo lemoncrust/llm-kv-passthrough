@@ -50,6 +50,19 @@ class FakeWorkerExecutor:
         return await asyncio.get_running_loop().run_in_executor(self._pool, functools.partial(fn, *args, **kwargs))
 
 
+class FakeDiskWorker:
+    """LMCache's LocalDiskWorker: submit_task hands a job to its executor. A put runs that coroutine on the
+    backend's own event loop thread (asyncio.run_coroutine_threadsafe), whose context is not the request's."""
+
+    def __init__(self) -> None:
+        self.executor = FakeWorkerExecutor()
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, name="lmcache-loop", daemon=True).start()
+
+    async def submit_task(self, task_type, task, *args, **kwargs):  # noqa: ARG002
+        return await self.executor.submit_job(task, *args, priority=0, **kwargs)
+
+
 class FakeDiskBackend:
     """Duck-typed LocalDiskBackend: puts write files on a worker thread."""
 
@@ -59,9 +72,10 @@ class FakeDiskBackend:
 
     def __init__(self) -> None:
         self.store: dict[str, FakeMemoryObj] = {}
-        self.writer_threads: list[threading.Thread] = []
+        self.write_futures: list = []
+        self.hold_writes: threading.Event | None = None  # set: writes wait for it before writing
         # the pool capacities LocalDiskBackend exposes (3 and 5); distinct so a swap shows
-        self.disk_worker = SimpleNamespace(executor=FakeWorkerExecutor())
+        self.disk_worker = FakeDiskWorker()
         self._read_thread_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="disk-read")
 
     def _key_to_path(self, key) -> str:
@@ -74,20 +88,21 @@ class FakeDiskBackend:
 
     def submit_put_task(self, key, obj):
         self.store[str(key)] = obj
+        # like LocalDiskBackend: the write job is submitted from the loop thread
+        put = self.disk_worker.submit_task("put", self._write, key=key, obj=obj)
+        self.write_futures.append(asyncio.run_coroutine_threadsafe(put, self.disk_worker.loop))
 
-        def write(obj=obj, key=key):
-            self.write_file(obj.byte_array, self._key_to_path(key))
-
-        t = threading.Thread(target=write, name="lmcache-worker")
-        self.writer_threads.append(t)
-        t.start()
+    def _write(self, key, obj):
+        if self.hold_writes is not None:
+            assert self.hold_writes.wait(timeout=5)
+        self.write_file(obj.byte_array, self._key_to_path(key))
 
     def exists_in_put_tasks(self, key):  # noqa: ARG002
         return False
 
     def join_writers(self) -> None:
-        for t in self.writer_threads:
-            t.join()
+        for future in self.write_futures:
+            future.result(timeout=5)
 
     def get_blocking(self, key):
         obj = self.store.get(str(key))
@@ -190,7 +205,7 @@ class PooledDiskBackend(FakeDiskBackend):
         return list(self._read_thread_pool.map(functools.partial(self._read, hold=hold), keys))
 
     async def batched_get_non_blocking(self, lookup_id, keys, transfer_spec=None):  # noqa: ARG002
-        return await self.disk_worker.executor.submit_job(lambda: [self._read(key) for key in keys], priority=0)
+        return await self.disk_worker.submit_task("prefetch", lambda: [self._read(key) for key in keys])
 
 
 class FakeStorageManager:
@@ -213,8 +228,9 @@ class FakeStorageManager:
 
 
 class FakeEngine:
-    def __init__(self, backends, block_mapping=None):
+    def __init__(self, backends, block_mapping=None, use_layerwise=False):
         self.storage_manager = FakeStorageManager(backends, block_mapping)
+        self.use_layerwise = use_layerwise
 
 
 @pytest.fixture
@@ -363,7 +379,15 @@ class TestInstall:
 
     def test_missing_surface_raises(self, tracer):
         with pytest.raises(RuntimeError, match="storage_backends"):
+            install_lmcache_trace(SimpleNamespace(use_layerwise=False), tracer, instance_id=INSTANCE, rank=0)
+        with pytest.raises(RuntimeError, match="no use_layerwise"):
             install_lmcache_trace(object(), tracer, instance_id=INSTANCE, rank=0)
+
+    def test_a_layerwise_engine_is_refused(self, tracer):
+        engine = FakeEngine({"LocalDiskBackend": FakeDiskBackend()}, use_layerwise=True)
+        with pytest.raises(RuntimeError, match="layerwise"):
+            install_lmcache_trace(engine, tracer, instance_id=INSTANCE, rank=0)
+        assert not read(tracer)  # refused before any backend is declared or hooked
 
 
 class TestStorePath:
@@ -387,16 +411,58 @@ class TestStorePath:
         put_ids = {p["attrs"]["chunk_hash"]: p["span_id"] for p in puts}
         for w in writes:
             assert w["trace_id"] == "t"
-            assert w["thread"] == "lmcache-worker"
+            assert w["thread"].startswith("lmcache-worker")
             assert w["attrs"]["bytes"] == 1024
             hash_in_path = int(w["attrs"]["path"].split("@")[-1].split(".")[0], 16)
             assert w["parent_id"] == put_ids[hash_in_path]
             # the write names its chunk, which only the put that scheduled it knew
             assert w["attrs"]["chunk_hash"] == hash_in_path
             assert {k: w["attrs"][k] for k in disk_tier} == disk_tier
-        assert tracer.bound(("path", "/fake/model@1@0@1.pt")) is None  # consumed
         assert tracer.counters[("logical", "put", "FakeDiskBackend")] == [2, 2048]
         assert tracer.counters[("io", "write", "FakeDiskBackend")] == [2, 2048]
+
+    def test_concurrent_requests_writing_one_chunk_each_keep_their_own_write(self, tracer):
+        # Both requests put chunk 1 before either write runs, so the file path names neither write's put.
+        disk = FakeDiskBackend()
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
+        disk.hold_writes = threading.Event()
+        for trace_id in ("a", "b"):
+            with spans.root("request", trace_id=trace_id), spans.span("rank.store"):
+                disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(8)])
+        disk.hold_writes.set()
+        disk.join_writers()
+
+        recs = read(tracer)
+        put_id_by_trace = {r["trace_id"]: r["span_id"] for r in recs if r["name"] == "lmcache.put"}
+        writes = [r for r in recs if r["name"] == "lmcache.write_file"]
+        assert sorted(w["trace_id"] for w in writes) == ["a", "b"]
+        assert all(w["parent_id"] == put_id_by_trace[w["trace_id"]] for w in writes)
+        assert all(w["attrs"]["chunk_hash"] == 1 for w in writes)
+
+    def test_a_write_not_from_a_traced_put_names_no_chunk(self, tracer):
+        disk = FakeDiskBackend()
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
+        with spans.root("request", trace_id="t") as request:
+            disk.write_file(bytearray(8), "/fake/x.pt")
+        (write,) = [r for r in read(tracer) if r["name"] == "lmcache.write_file"]
+        assert write["parent_id"] == request.span_id and "chunk_hash" not in write["attrs"]
+
+    def test_each_rank_eviction_names_the_request_that_stored_it_on_that_rank(self, tracer):
+        # one chunk hash on every rank: each rank's owner is its own
+        disks = [FakeDiskBackend() for _ in range(2)]
+        for rank, disk in enumerate(disks):
+            engine = FakeEngine({"LocalDiskBackend": disk})
+            install_lmcache_trace(engine, tracer, instance_id=f"kvbench-r{rank}", rank=rank)
+        for rank, disk in enumerate(disks):
+            with spans.root("request", trace_id=f"owner-r{rank}"):
+                disk.batched_submit_put_task([FakeKey(7)], [FakeMemoryObj(16)])
+            disk.join_writers()
+        with spans.root("request", trace_id="evictor"):
+            for disk in disks:
+                assert disk.remove(FakeKey(7)) is True
+
+        evicts = [r["attrs"] for r in read(tracer) if r["name"] == "lmcache.evict"]
+        assert sorted((e["rank"], e["owner_trace_id"]) for e in evicts) == [(0, "owner-r0"), (1, "owner-r1")]
 
     def test_eviction_records_victim_owner(self, tracer):
         disk = FakeDiskBackend()
@@ -587,7 +653,7 @@ class TestPools:
 
     def test_missing_job_surface_raises(self, tracer):
         disk = FakeDiskBackend()
-        disk.disk_worker.executor = SimpleNamespace(max_workers=3)  # its pool capacity, but no submit_job
+        disk.disk_worker = SimpleNamespace(executor=SimpleNamespace(max_workers=3))  # no submit_task
         with pytest.raises(RuntimeError, match="request context into the pools of disk backend LocalDiskBackend"):
             install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
 

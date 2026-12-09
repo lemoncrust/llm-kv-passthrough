@@ -119,7 +119,10 @@ def _wrap_submit_put_task(backend: Any) -> None:
         result = orig_submit_put_task(key, memory_obj, *args, **kwargs)
         admissions = _store_admissions.get()
         if admissions is not None:
-            held = orig_contains(key) or backend.exists_in_put_tasks(key)
+            # The pending write first: a finishing write publishes the key
+            # before it drops its pending entry, so in this order a write that
+            # finishes between the two checks is seen by one of them.
+            held = backend.exists_in_put_tasks(key) or orig_contains(key)
             admissions.hash_to_verdicts[int(key.chunk_hash)].append(bool(held))
         return result
 

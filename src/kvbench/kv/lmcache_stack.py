@@ -117,7 +117,18 @@ class LMCacheStack(KVStack):
             return
         # The engine builder spins up worker threads and allocates the CPU
         # buffer pool; keep it off the event loop.
-        await asyncio.to_thread(self._start_engine)
+        await asyncio.to_thread(self._start_engine_or_undo)
+
+    def _start_engine_or_undo(self) -> None:
+        """Start the engines; if any step fails, destroy those already
+        created and drop an owned tracer, so a later start() begins afresh
+        (get_or_create would hand back an engine already hooked)."""
+        try:
+            self._start_engine()
+        except BaseException:
+            self._destroy_engines()
+            self._release_tracer()
+            raise
 
     def _start_engine(self) -> None:
         try:
@@ -189,9 +200,10 @@ class LMCacheStack(KVStack):
                 broadcast_fn=lambda _tensor, _src: None,
                 broadcast_object_fn=lambda obj, _src: obj,
             )
+            # recorded before post_init, so a failure from here on destroys it
+            self._engine_instance_ids.append(rank_instance)
             engine.post_init()
             self._engines.append(engine)
-            self._engine_instance_ids.append(rank_instance)
             self._connectors.append(connector)
 
             if self._tracer is not None:
@@ -502,22 +514,30 @@ class LMCacheStack(KVStack):
         if self._engine is None:
             return
         await asyncio.to_thread(self._close_sync)
+        self._release_tracer()
+
+    def _release_tracer(self) -> None:
         if self._tracer is not None:
             if self._owns_tracer:
                 spans.uninstall()
+                self._owns_tracer = False
             self._tracer = None
 
-    def _close_sync(self) -> None:
-        from lmcache.v1.cache_engine import LMCacheEngineBuilder
+    def _destroy_engines(self) -> None:
+        if self._engine_instance_ids:  # none when start failed to import lmcache
+            from lmcache.v1.cache_engine import LMCacheEngineBuilder
 
-        for engine_instance_id in self._engine_instance_ids:
-            try:
-                LMCacheEngineBuilder.destroy(engine_instance_id)
-            except Exception as e:
-                logger.warning(f"Error destroying LMCache engine {engine_instance_id}: {e}")
+            for engine_instance_id in self._engine_instance_ids:
+                try:
+                    LMCacheEngineBuilder.destroy(engine_instance_id)
+                except Exception as e:
+                    logger.warning(f"Error destroying LMCache engine {engine_instance_id}: {e}")
         self._engines = []
         self._engine_instance_ids = []
         self._connectors = []
+
+    def _close_sync(self) -> None:
+        self._destroy_engines()
         self._engine = None
         self._connector = None
         self._chunk_size = None
