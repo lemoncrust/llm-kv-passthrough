@@ -11,6 +11,22 @@ from __future__ import annotations
 import abc
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
+
+
+class ChunkIdentity(NamedTuple):
+    """One chunk of a token sequence as the stack keys it.
+
+    Attributes:
+        chunk_index: Zero-based position of the chunk in the sequence.
+        chunk_hash: The stack's own identifier for the chunk (a prefix hash:
+            equal for equal prefixes, independent of rank).
+        token_count: Tokens in the chunk.
+    """
+
+    chunk_index: int
+    chunk_hash: int
+    token_count: int
 
 
 @dataclass
@@ -97,6 +113,18 @@ class KVStack(abc.ABC):
 
         Returns:
             Number of leading tokens whose KV data was retrieved.
+        """
+
+    @abc.abstractmethod
+    def chunk_identities(self, tokens: list[int]) -> list[ChunkIdentity]:
+        """Identify the chunks of a sequence the stack would key, without cache access.
+
+        Args:
+            tokens: Full token sequence from position 0.
+
+        Returns:
+            One entry per chunk the stack makes a key for, in sequence order.
+            A trailing partial chunk the stack never keys is left out.
         """
 
     @abc.abstractmethod

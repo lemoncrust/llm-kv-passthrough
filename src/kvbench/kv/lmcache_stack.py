@@ -16,6 +16,11 @@ Storage is configured through LMCache's own application configuration:
    ``LMCacheEngineConfig.from_env()``.
 
 KV-Bench deliberately has no storage settings of its own.
+
+When tracing, the stack records its setup once as a root ``kv.stack_info``
+mark: ``rank_count`` (the TP size, one engine per rank), ``tokens_per_chunk``
+and ``kv_bytes_per_token_per_rank``. Each engine's backends are declared by
+the hooks (`kvbench.trace.lmcache_hooks`).
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from kvbench.core.models import get_model_profile
-from kvbench.kv.base import KVStack, KVStackStats
+from kvbench.kv.base import ChunkIdentity, KVStack, KVStackStats
 from kvbench.trace import spans
 
 if TYPE_CHECKING:
@@ -76,6 +81,7 @@ class LMCacheStack(KVStack):
         self.tp_size = max(1, int(tp_size))
         self.stats = KVStackStats()
         self._engines: list[Any] = []
+        self._engine_instance_ids: list[str] = []
         self._connectors: list[Any] = []
         self._engine: Any = None
         self._connector: Any = None
@@ -169,18 +175,38 @@ class LMCacheStack(KVStack):
             )
             engine.post_init()
             self._engines.append(engine)
+            self._engine_instance_ids.append(rank_instance)
             self._connectors.append(connector)
 
             if self._tracer is not None:
                 from kvbench.trace.lmcache_hooks import install_lmcache_trace
 
                 wrapped = install_lmcache_trace(
-                    engine, self._tracer, instance_id=rank_instance, trace_cpu_tier=self.trace_cpu_tier
+                    engine,
+                    self._tracer,
+                    instance_id=rank_instance,
+                    rank=rank,
+                    trace_cpu_tier=self.trace_cpu_tier,
                 )
                 logger.info(
                     f"KV trace enabled for rank {rank} -> {self.trace_file} "
                     f"(backends: {wrapped})"
                 )
+
+        if self._tracer is not None:
+            # The bytes of one token's KV shard on one rank, as each engine's
+            # kv_shape lays it out: K and V, per layer, per head on the rank.
+            kv_bytes_per_token_per_rank = (
+                2 * kv_layers * heads_per_rank * profile.head_dim * profile.bytes_per_element
+            )
+            self._tracer.mark(
+                "kv.stack_info",
+                parent=None,
+                instance_id=self.instance_id,
+                rank_count=tp,
+                tokens_per_chunk=chunk_size,
+                kv_bytes_per_token_per_rank=kv_bytes_per_token_per_rank,
+            )
 
         self._engine = self._engines[0]
         self._connector = self._connectors[0]
@@ -211,6 +237,19 @@ class LMCacheStack(KVStack):
         self.stats.lookup_tokens += len(tokens)
         self.stats.hit_tokens += hit
         return int(hit)
+
+    def chunk_identities(self, tokens: list[int]) -> list[ChunkIdentity]:
+        # Every rank's engine hashes the same prefix to the same value (the
+        # rank is a separate key field), so rank 0's token database speaks
+        # for all of them.
+        token_database = self._require_engine().token_database
+        chunk_size = self.chunk_size
+        return [
+            ChunkIdentity(
+                chunk_index=start // chunk_size, chunk_hash=int(chunk_hash), token_count=end - start
+            )
+            for start, end, chunk_hash in token_database.process_tokens(tokens, make_key=False)
+        ]
 
     async def store(self, tokens: list[int], skip_leading: int = 0) -> None:
         self._require_engine()
@@ -365,10 +404,14 @@ class LMCacheStack(KVStack):
     def _close_sync(self) -> None:
         from lmcache.v1.cache_engine import LMCacheEngineBuilder
 
-        try:
-            LMCacheEngineBuilder.destroy(self.instance_id)
-        except Exception as e:
-            logger.warning(f"Error destroying LMCache engine {self.instance_id}: {e}")
+        for engine_instance_id in self._engine_instance_ids:
+            try:
+                LMCacheEngineBuilder.destroy(engine_instance_id)
+            except Exception as e:
+                logger.warning(f"Error destroying LMCache engine {engine_instance_id}: {e}")
+        self._engines = []
+        self._engine_instance_ids = []
+        self._connectors = []
         self._engine = None
         self._connector = None
         self._chunk_size = None

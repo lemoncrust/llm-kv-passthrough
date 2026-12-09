@@ -40,6 +40,7 @@ class FakeDiskBackend:
 
     use_odirect = True
     os_disk_bs = 4096
+    max_cache_size = 3 * 2**29  # LocalDiskBackend's capacity in bytes
 
     def __init__(self) -> None:
         self.store: dict[str, FakeMemoryObj] = {}
@@ -106,13 +107,12 @@ class FakeDiskBackend:
 class FakeCPUBackend:
     """Duck-typed LocalCPUBackend: resident objects in a dict, no file I/O."""
 
-    class Cfg:
-        max_local_cpu_size = 0.25
-
     def __init__(self) -> None:
         self.hot: dict[str, FakeMemoryObj] = {}
         self.keys: dict[str, FakeKey] = {}
-        self.config = self.Cfg()
+        # the allocator size, not the configured GB, is the capacity
+        self.config = SimpleNamespace(max_local_cpu_size=0.25)
+        self.memory_allocator = SimpleNamespace(size=2**27)
 
     def contains(self, key, pin=False):  # noqa: ARG002
         return str(key) in self.hot
@@ -170,7 +170,6 @@ class FakeStorageManager:
     def __init__(self, backends, block_mapping=None):
         self.storage_backends = backends
         self._block_mapping = block_mapping or {}
-        self.config = SimpleNamespace(max_local_disk_size=0.5)
 
     def get_block_mapping(self, chunk_infos):  # noqa: ARG002
         return self._block_mapping
@@ -196,45 +195,73 @@ def read(tracer):
 class TestInstall:
     def test_wraps_disk_backend_and_reports_it(self, tracer):
         disk = FakeDiskBackend()
-        wrapped = install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        wrapped = install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         assert wrapped == ["LocalDiskBackend"]
         info = next(r for r in read(tracer) if r["name"] == "lmcache.backend_info")
         assert info["parent_id"] is None
+        pool = "kvbench-r0/LocalDiskBackend/"
         assert info["attrs"] == {
             "tier": "FakeDiskBackend",
             "backend_name": "LocalDiskBackend",
             "instance_id": INSTANCE,
+            "rank": 0,
+            "capacity_bytes": 3 * 2**29,
             "use_odirect": True,
             "os_disk_bs": 4096,
-            "max_local_disk_size_gb": 0.5,
             "pools": [
-                {"pool_id": "kvbench-r0/LocalDiskBackend/disk_worker", "role": "disk_worker", "capacity": 3},
-                {"pool_id": "kvbench-r0/LocalDiskBackend/disk_read", "role": "disk_read", "capacity": 5},
-                {"pool_id": "kvbench-r0/LocalDiskBackend/inline", "role": "inline", "capacity": 1},
+                {"pool_id": pool + "disk_worker", "role": "disk_worker", "capacity": 3},
+                {"pool_id": pool + "disk_read", "role": "disk_read", "capacity": 5},
+                {"pool_id": pool + "inline", "role": "inline", "capacity": 1},
             ],
+            # the worker runs writes and prefetch reads; the other two pools only read
+            "read_pool_ids": [pool + "disk_worker", pool + "disk_read", pool + "inline"],
+            "write_pool_ids": [pool + "disk_worker"],
         }
 
-    def test_skips_cpu_backend(self, tracer):
-        wrapped = install_lmcache_trace(FakeEngine({"LocalCPUBackend": FakeCPUBackend()}), tracer, instance_id=INSTANCE)
+    def test_unwrapped_cpu_backend_is_still_declared(self, tracer):
+        engine = FakeEngine({"LocalCPUBackend": FakeCPUBackend()})
+        wrapped = install_lmcache_trace(engine, tracer, instance_id="kvbench-r1", rank=1)
         assert wrapped == []
-        assert all(r["name"] != "lmcache.backend_info" for r in read(tracer))
+        (info,) = [r for r in read(tracer) if r["name"] == "lmcache.backend_info"]
+        assert info["parent_id"] is None
+        assert info["attrs"] == {
+            "tier": "LocalCPUBackend",
+            "backend_name": "LocalCPUBackend",
+            "instance_id": "kvbench-r1",
+            "rank": 1,
+            "capacity_bytes": 2**27,
+            "pools": [],
+            "read_pool_ids": [],
+            "write_pool_ids": [],
+        }
+        # declared, not wrapped: its operations record nothing
+        cpu = engine.storage_manager.storage_backends["LocalCPUBackend"]
+        with spans.root("request", trace_id="t"), spans.span("rank.store"):
+            cpu.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(8)])
+        assert [r["name"] for r in read(tracer)] == ["lmcache.backend_info", "rank.store", "request"]
+
+    def test_capacity_surface_missing_raises(self, tracer):
+        cpu = FakeCPUBackend()
+        cpu.memory_allocator = SimpleNamespace()  # an allocator with no size
+        with pytest.raises(RuntimeError, match="capacity of CPU backend LocalCPUBackend"):
+            install_lmcache_trace(FakeEngine({"LocalCPUBackend": cpu}), tracer, instance_id=INSTANCE, rank=0)
+        disk = FakeDiskBackend()
+        disk.max_cache_size = None
+        with pytest.raises(RuntimeError, match="capacity of disk backend LocalDiskBackend"):
+            install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
 
     def test_cpu_backend_wrapped_when_enabled(self, tracer):
         cpu, disk = FakeCPUBackend(), FakeDiskBackend()
         engine = FakeEngine({"LocalCPUBackend": cpu, "LocalDiskBackend": disk})
-        wrapped = install_lmcache_trace(engine, tracer, instance_id=INSTANCE, trace_cpu_tier=True)
+        wrapped = install_lmcache_trace(engine, tracer, instance_id=INSTANCE, rank=0, trace_cpu_tier=True)
         assert wrapped == ["LocalCPUBackend", "LocalDiskBackend"]
         infos = {
             r["attrs"]["tier"]: r["attrs"]
             for r in read(tracer)
             if r["name"] == "lmcache.backend_info"
         }
-        assert infos["LocalCPUBackend"] == {
-            "tier": "LocalCPUBackend",
-            "backend_name": "LocalCPUBackend",
-            "instance_id": INSTANCE,
-            "max_local_cpu_size_gb": 0.25,
-        }
+        assert infos["LocalCPUBackend"]["capacity_bytes"] == 2**27
+        assert infos["FakeDiskBackend"]["capacity_bytes"] == 3 * 2**29
 
         # write-through store: one put per tier for the same chunk, lmcache.write_file only for disk
         with spans.root("request", trace_id="owner"), spans.span("rank.store") as store:
@@ -280,7 +307,9 @@ class TestInstall:
 
     def test_cpu_clear_at_shutdown_nests_its_removes(self, tracer):
         cpu = FakeCPUBackend()
-        install_lmcache_trace(FakeEngine({"LocalCPUBackend": cpu}), tracer, instance_id=INSTANCE, trace_cpu_tier=True)
+        install_lmcache_trace(
+            FakeEngine({"LocalCPUBackend": cpu}), tracer, instance_id=INSTANCE, rank=0, trace_cpu_tier=True
+        )
         with spans.root("request", trace_id="owner"):
             cpu.batched_submit_put_task([FakeKey(1), FakeKey(2)], [FakeMemoryObj(8)] * 2)
         assert cpu.clear() == 512  # outside any request, as close() runs at shutdown
@@ -295,13 +324,13 @@ class TestInstall:
 
     def test_missing_surface_raises(self, tracer):
         with pytest.raises(RuntimeError, match="storage_backends"):
-            install_lmcache_trace(object(), tracer, instance_id=INSTANCE)
+            install_lmcache_trace(object(), tracer, instance_id=INSTANCE, rank=0)
 
 
 class TestStorePath:
     def test_put_and_worker_thread_write_nest_under_the_store(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
 
         with spans.root("request", trace_id="t"), spans.span("rank.store") as store:
             disk.batched_submit_put_task([FakeKey(1), FakeKey(2)], [FakeMemoryObj(1024)] * 2)
@@ -328,7 +357,7 @@ class TestStorePath:
 
     def test_eviction_records_victim_owner(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         with spans.root("request", trace_id="owner"):
             disk.batched_submit_put_task([FakeKey(7)], [FakeMemoryObj(16)])
         disk.join_writers()
@@ -349,7 +378,7 @@ class TestStorePath:
 class TestReadPath:
     def test_lookup_contains_marks(self, tracer):
         disk = FakeDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(8)])
         disk.join_writers()
         with spans.root("request", trace_id="t"), spans.span("kv.lookup") as lookup:
@@ -372,7 +401,7 @@ class TestReadPath:
         }
         disk = FakeDiskBackend()
         engine = FakeEngine({"LocalDiskBackend": disk}, block_mapping=mapping)
-        install_lmcache_trace(engine, tracer, instance_id=INSTANCE)
+        install_lmcache_trace(engine, tracer, instance_id=INSTANCE, rank=0)
         disk.batched_submit_put_task([FakeKey(3)], [FakeMemoryObj(32)])
         disk.join_writers()
 
@@ -412,9 +441,9 @@ class TestReadPath:
 class TestPools:
     POOL = "kvbench-r0/LocalDiskBackend/"
 
-    def _stored(self, tracer, hashes, instance_id=INSTANCE):
+    def _stored(self, tracer, hashes, instance_id=INSTANCE, rank=0):
         disk = PooledDiskBackend()
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=instance_id)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=instance_id, rank=rank)
         disk.batched_submit_put_task([FakeKey(h) for h in hashes], [FakeMemoryObj(8)] * len(hashes))
         disk.join_writers()
         return disk
@@ -448,7 +477,7 @@ class TestPools:
         assert next(r for r in reads if r["trace_id"] == "single")["thread"] == threading.current_thread().name
 
     def test_engines_whose_threads_share_names_get_distinct_pools(self, tracer):
-        disks = [self._stored(tracer, [1, 2], instance_id=f"kvbench-r{rank}") for rank in (0, 1)]
+        disks = [self._stored(tracer, [1, 2], instance_id=f"kvbench-r{rank}", rank=rank) for rank in (0, 1)]
         for disk in disks:
             with spans.root("request", trace_id="t"), spans.span("rank.retrieve"):
                 disk.batched_get_blocking([FakeKey(1), FakeKey(2)])
@@ -474,7 +503,7 @@ class TestPools:
         disk = FakeDiskBackend()
         del disk._read_thread_pool
         with pytest.raises(RuntimeError, match="I/O pools of disk backend LocalDiskBackend"):
-            install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+            install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
 
 
 class RealFileDiskBackend(FakeDiskBackend):
@@ -523,7 +552,7 @@ class RealFileDiskBackend(FakeDiskBackend):
 class TestFsCalls:
     def _store_and_read(self, tracer, tmp_path, *, use_odirect):
         disk = RealFileDiskBackend(tmp_path, use_odirect=use_odirect)
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         with spans.root("request", trace_id="t"), spans.span("rank.store"):
             disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
         disk.join_writers()
@@ -578,7 +607,7 @@ class TestFsCalls:
                 f.close()  # the `with` exit then closes an already-closed file
 
         disk.write_file = write_file
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         with spans.root("request", trace_id="t"), spans.span("rank.store"):
             disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
         disk.join_writers()
@@ -589,7 +618,7 @@ class TestFsCalls:
     def test_disk_eviction_records_one_unlink_of_the_written_file(self, tracer, tmp_path, delete_func):
         disk = RealFileDiskBackend(tmp_path, use_odirect=True)
         disk.delete_func = delete_func
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         with spans.root("request", trace_id="owner"), spans.span("rank.store"):
             disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
         disk.join_writers()
@@ -618,7 +647,7 @@ class TestFsCalls:
 
     def test_failed_deletion_keeps_its_error(self, tracer, tmp_path):
         disk = RealFileDiskBackend(tmp_path, use_odirect=True)
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
         disk.batched_submit_put_task([FakeKey(1)], [FakeMemoryObj(64)])
         disk.join_writers()
         path = tmp_path / "model@1@0@1.pt"
@@ -645,7 +674,11 @@ class TestFsCalls:
         cpu.remove = cpu_remove
         disk = RealFileDiskBackend(tmp_path, use_odirect=False)
         install_lmcache_trace(
-            FakeEngine({"LocalCPUBackend": cpu, "LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, trace_cpu_tier=True
+            FakeEngine({"LocalCPUBackend": cpu, "LocalDiskBackend": disk}),
+            tracer,
+            instance_id=INSTANCE,
+            rank=0,
+            trace_cpu_tier=True,
         )
         with spans.root("request", trace_id="t"), spans.span("rank.store"):
             for func in (os.remove, os.unlink):
@@ -657,7 +690,9 @@ class TestFsCalls:
         assert not [r for r in recs if r["name"] == "fs.unlink"]
 
     def test_calls_outside_file_spans_are_not_recorded(self, tracer, tmp_path):
-        install_lmcache_trace(FakeEngine({"LocalDiskBackend": FakeDiskBackend()}), tracer, instance_id=INSTANCE)
+        install_lmcache_trace(
+            FakeEngine({"LocalDiskBackend": FakeDiskBackend()}), tracer, instance_id=INSTANCE, rank=0
+        )
         with spans.root("request", trace_id="t"), spans.span("rank.store"):
             with open(tmp_path / "x", "wb") as f:
                 f.write(b"abc")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from kvbench.kv.base import KVStack, KVStackStats
+from kvbench.kv.base import ChunkIdentity, KVStack, KVStackStats
 from kvbench.servers.warmup import WarmupController, WarmupRequest
 
 
@@ -48,6 +48,9 @@ class FakeKVStack(KVStack):
 
     async def retrieve(self, tokens: list[int]) -> int:
         return await self.lookup(tokens)
+
+    def chunk_identities(self, tokens: list[int]) -> list[ChunkIdentity]:
+        raise NotImplementedError("warmup never asks for chunk identities")
 
     async def close(self) -> None:
         pass

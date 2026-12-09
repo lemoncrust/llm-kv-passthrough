@@ -362,6 +362,12 @@ class TestTracing:
         tok = by["tokenize"]["attrs"]
         assert tok["chunk_size"] == 16 and tok["tokens"] > 32
         assert tok["full_chunks"] == tok["tokens"] // 16
+        # the input as the stack identifies it: here every full chunk, in order
+        tokens = server.processor.simulate_tokenize(self.make_request(self.LONG_PROMPT).prompt_text)
+        assert tok["input_chunks"] == [c._asdict() for c in server.kv.chunk_identities(tokens)]
+        assert [(c["chunk_index"], c["token_count"]) for c in tok["input_chunks"]] == [
+            (i, 16) for i in range(tok["full_chunks"])
+        ]
         assert by["kv.lookup"]["attrs"] == {"tokens": tok["tokens"], "hit_tokens": 0, "hit_chunks": 0}
         pre = by["prefill.compute"]["attrs"]
         assert pre["miss_tokens"] == tok["tokens"] and pre["context_tokens"] == 0
@@ -402,6 +408,11 @@ class TestTracing:
         # the trailing partial chunk is still computed, but nothing new is stored
         assert by["prefill.compute"]["attrs"]["context_tokens"] == full * 16
         assert "kv.store" not in by
+        # a cache hit changes nothing about the request's input
+        cold = next(
+            r for r in self.spans_of(tracer) if r["name"] == "tokenize" and r["trace_id"] != "t2"
+        )
+        assert by["tokenize"]["attrs"]["input_chunks"] == cold["attrs"]["input_chunks"]
 
     async def test_streaming_marks_first_chunk_before_decode(
         self, server: CombinedServer, tracer

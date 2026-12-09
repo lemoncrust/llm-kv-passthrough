@@ -7,7 +7,7 @@ storage I/O (production code never does either — real stacks own storage).
 
 from __future__ import annotations
 
-from kvbench.kv.base import KVStack, KVStackStats
+from kvbench.kv.base import ChunkIdentity, KVStack, KVStackStats
 
 
 class FakeKVStack(KVStack):
@@ -74,6 +74,15 @@ class FakeKVStack(KVStack):
         self.stats.retrieves += 1
         self.stats.retrieved_tokens += hit
         return hit
+
+    def chunk_identities(self, tokens: list[int]) -> list[ChunkIdentity]:
+        size = self._chunk_size
+        return [
+            ChunkIdentity(
+                chunk_index=k // size - 1, chunk_hash=hash(tuple(tokens[:k])), token_count=size
+            )
+            for k in range(size, len(tokens) + 1, size)
+        ]
 
     async def close(self) -> None:
         self.closed = True

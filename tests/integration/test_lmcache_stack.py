@@ -129,6 +129,79 @@ class TestLMCacheStack:
             await stack.close()
 
 
+class TestTraceSetupFacts:
+    """The setup a trace declares matches what the real engines do (tp=2)."""
+
+    @pytest.fixture
+    async def traced(self, tmp_path: Path):
+        from kvbench.trace import spans
+
+        stack = LMCacheStack(
+            model_profile="llama-3.1-8b",
+            instance_id=f"kvbench-test-{uuid.uuid4().hex[:8]}",
+            config_file=write_lmcache_config(tmp_path),
+            trace_file=tmp_path / "spans.jsonl",
+            tp_size=2,
+        )
+        await stack.start()
+        yield stack
+        await stack.close()
+        spans.uninstall()
+
+    @staticmethod
+    def records(stack: LMCacheStack) -> list[dict]:
+        import json
+
+        stack.trace_recorder.flush()
+        return [json.loads(line) for line in stack.trace_recorder.path.read_text().splitlines()]
+
+    @pytest.mark.asyncio
+    async def test_setup_marks_match_the_engines(self, traced: LMCacheStack) -> None:
+        tokens = list(range(600))  # two full chunks of 256 and a partial tail
+        await traced.store(tokens)
+        recs = self.records(traced)
+
+        (stack_info,) = [r for r in recs if r["name"] == "kv.stack_info"]
+        assert stack_info["parent_id"] is None
+        assert stack_info["attrs"]["rank_count"] == 2
+        assert stack_info["attrs"]["tokens_per_chunk"] == 256
+        # LMCache's own chunk objects measure the per-rank bytes
+        puts = [r for r in recs if r["name"] == "lmcache.put"]
+        assert len(puts) == 4  # two chunks, on each of two ranks
+        per_token = stack_info["attrs"]["kv_bytes_per_token_per_rank"]
+        assert {p["attrs"]["bytes"] for p in puts} == {per_token * 256}
+
+        infos = [r["attrs"] for r in recs if r["name"] == "lmcache.backend_info"]
+        rank_tier_capacity = {(i["rank"], i["tier"], i["capacity_bytes"]) for i in infos}
+        # the config file sets 1.0 GiB of CPU and 2.0 GiB of disk per engine
+        assert rank_tier_capacity == {
+            (rank, tier, capacity)
+            for rank in (0, 1)
+            for tier, capacity in (("LocalCPUBackend", 2**30), ("LocalDiskBackend", 2 * 2**30))
+        }
+        assert {i["instance_id"] for i in infos if i["rank"] == 1} == {f"{traced.instance_id}-r1"}
+
+    @pytest.mark.asyncio
+    async def test_chunk_identities_are_the_keys_the_engines_store(
+        self, traced: LMCacheStack
+    ) -> None:
+        tokens = list(range(600))
+        identities = traced.chunk_identities(tokens)
+        await traced.store(tokens)
+
+        assert [(c.chunk_index, c.token_count) for c in identities] == [(0, 256), (1, 256)]
+        recs = self.records(traced)
+        rank_stores = [r for r in recs if r["name"] == "rank.store"]
+        assert len(rank_stores) == 2
+        for rank_store in rank_stores:
+            stored = [
+                r["attrs"]["chunk_hash"]
+                for r in recs
+                if r["name"] == "lmcache.put" and r["parent_id"] == rank_store["span_id"]
+            ]
+            assert stored == [c.chunk_hash for c in identities]
+
+
 class TestFactory:
     """The factory builds a real LMCache stack from KV-Bench config."""
 

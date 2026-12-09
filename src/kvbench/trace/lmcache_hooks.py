@@ -21,13 +21,23 @@ same seam LMCache's own AuditBackend uses:
   duration, ``pool_id``). The Python filesystem calls they make nest under
   them as ``fs.*`` spans.
 
+Every backend of the engine, wrapped or not, is declared once by a root
+``lmcache.backend_info`` mark: ``tier`` (class name), ``backend_name``,
+``instance_id``, ``rank``, ``capacity_bytes`` (the CPU tier's allocator
+size, the disk tier's max_cache_size; absent for other backends), and
+``pools`` / ``read_pool_ids`` / ``write_pool_ids`` (empty for a backend
+without pools). A disk backend also records ``use_odirect`` and
+``os_disk_bs``.
+
 Pools: a disk backend runs its chunk file I/O in three pools, each with a
-fixed capacity (how many files it reads or writes at once), recorded once
-in the backend's ``lmcache.backend_info`` mark as ``pools`` [{pool_id, role,
-capacity}]. A pool id is ``<engine instance>/<backend name>/<role>``. Roles:
+fixed capacity (how many files it reads or writes at once), recorded in its
+``lmcache.backend_info`` as ``pools`` [{pool_id, role, capacity}], whether
+or not the run uses them. A pool id is ``<engine instance>/<backend
+name>/<role>``. Roles:
 
 - ``disk_worker``: the backend's priority-queue worker (capacity = its
-  worker count); runs every write and the non-blocking (prefetch) reads.
+  worker count); runs every write and the non-blocking (prefetch) reads,
+  so it is in both ``read_pool_ids`` and ``write_pool_ids``.
 - ``disk_read``: the thread pool of a blocking batched get of 2+ chunks.
 - ``inline``: capacity 1, a read the requesting thread performs itself (a
   single-chunk blocking get).
@@ -39,8 +49,8 @@ and the engine's StorageManager.get_block_mapping -> ``lmcache.block_map``
 per tier: the point where LMCache assigns each chunk of a retrieve to the
 tier that serves it.
 
-The CPU tier (LocalCPUBackend) is RAM, not storage I/O, and is left
-unwrapped unless ``trace_cpu_tier`` is set. When it is, the same logical
+The CPU tier (LocalCPUBackend) is RAM, not storage I/O, and its operations
+are left unwrapped unless ``trace_cpu_tier`` is set. When it is, the same logical
 hooks apply with ``tier=LocalCPUBackend`` (never ``io.*``: nothing is
 copied, a CPU put is a dict insert and a CPU get hands back the resident
 object). Reading those spans:
@@ -85,7 +95,7 @@ logger = logging.getLogger(__name__)
 
 
 def install_lmcache_trace(
-    engine: Any, tracer: Tracer, *, instance_id: str, trace_cpu_tier: bool = False
+    engine: Any, tracer: Tracer, *, instance_id: str, rank: int, trace_cpu_tier: bool = False
 ) -> list[str]:
     """Install span hooks on a started LMCache engine.
 
@@ -94,16 +104,18 @@ def install_lmcache_trace(
         tracer: The active span tracer (owns bindings and counters).
         instance_id: The id the engine was created under; unique among the
             engines writing to one trace.
+        rank: The rank the engine serves (its LMCache worker_id).
         trace_cpu_tier: Also wrap the LocalCPUBackend (RAM) tier; off by
-            default so traces contain storage operations only.
+            default so traces contain storage operations only. Its
+            ``lmcache.backend_info`` is recorded either way.
 
     Returns:
         Names of the storage backends that were wrapped.
 
     Raises:
         RuntimeError: If the engine does not expose the expected
-            storage_manager/storage_backends surface, or a disk backend
-            does not expose its pools.
+            storage_manager/storage_backends surface, or a CPU or disk
+            backend does not expose its capacity or pools.
     """
     storage_manager = getattr(engine, "storage_manager", None)
     backends = getattr(storage_manager, "storage_backends", None)
@@ -116,38 +128,37 @@ def install_lmcache_trace(
     wrapped: list[str] = []
     for name, backend in backends.items():
         tier = type(backend).__name__
+        info: dict[str, Any] = {}
+        pools: list[dict[str, Any]] = []
         if tier == "LocalCPUBackend":
-            if not trace_cpu_tier:
-                continue
-            _wrap_logical(backend, tier, tracer)
-            cfg = getattr(backend, "config", None)
-            tracer.mark(
-                "lmcache.backend_info",
-                parent=None,
-                tier=tier,
-                backend_name=name,
-                instance_id=instance_id,
-                max_local_cpu_size_gb=getattr(cfg, "max_local_cpu_size", None),
-            )
-            wrapped.append(name)
-            logger.info(f"KV trace hooks installed on backend {name} ({tier})")
-            continue
-        _wrap_logical(backend, tier, tracer)
-        if hasattr(backend, "write_file") and hasattr(backend, "read_file"):
+            info["capacity_bytes"] = _cpu_capacity_bytes(backend, name)
+        elif hasattr(backend, "write_file") and hasattr(backend, "read_file"):
             pools = _disk_pools(backend, instance_id, name)
-            _wrap_disk_io(backend, tier, tracer, {p["role"]: p["pool_id"] for p in pools})
-            fs_hooks.install(_fs_traced, _unlink_traced)
-            tracer.mark(
-                "lmcache.backend_info",
-                parent=None,
-                tier=tier,
-                backend_name=name,
-                instance_id=instance_id,
+            info.update(
+                capacity_bytes=_disk_capacity_bytes(backend, name),
                 use_odirect=bool(getattr(backend, "use_odirect", False)),
                 os_disk_bs=getattr(backend, "os_disk_bs", None),
-                max_local_disk_size_gb=storage_manager.config.max_local_disk_size,
-                pools=pools,
             )
+        # Every backend is declared, wrapped or not: it is part of the
+        # configuration whether or not its operations are recorded.
+        tracer.mark(
+            "lmcache.backend_info",
+            parent=None,
+            tier=tier,
+            backend_name=name,
+            instance_id=instance_id,
+            rank=rank,
+            **info,
+            pools=pools,
+            read_pool_ids=[p["pool_id"] for p in pools if p["role"] in _READ_POOL_ROLES],
+            write_pool_ids=[p["pool_id"] for p in pools if p["role"] in _WRITE_POOL_ROLES],
+        )
+        if tier == "LocalCPUBackend" and not trace_cpu_tier:
+            continue
+        _wrap_logical(backend, tier, tracer)
+        if pools:
+            _wrap_disk_io(backend, tier, tracer, {p["role"]: p["pool_id"] for p in pools})
+            fs_hooks.install(_fs_traced, _unlink_traced)
         wrapped.append(name)
         logger.info(f"KV trace hooks installed on backend {name} ({tier})")
 
@@ -308,6 +319,37 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
             return result
 
         backend.batched_get_non_blocking = traced_batched_get_non_blocking
+
+
+# The directions each disk pool role serves: the disk worker runs every write
+# and the prefetch reads, the other two roles only read.
+_READ_POOL_ROLES = frozenset({"disk_worker", "disk_read", "inline"})
+_WRITE_POOL_ROLES = frozenset({"disk_worker"})
+
+
+def _cpu_capacity_bytes(backend: Any, backend_name: str) -> int:
+    """The size of the buffer a LocalCPUBackend allocates chunks from.
+
+    The allocator's own size, not the configured GB: LMCache resizes it for
+    some setups (a larger first rank, a cap by available memory).
+    """
+    size = getattr(getattr(backend, "memory_allocator", None), "size", None)
+    if not isinstance(size, int):
+        raise RuntimeError(
+            f"Cannot record the capacity of CPU backend {backend_name}: its memory allocator "
+            "has no integer size (lmcache internals changed, or an unsupported allocator?)"
+        )
+    return size
+
+
+def _disk_capacity_bytes(backend: Any, backend_name: str) -> int:
+    size = getattr(backend, "max_cache_size", None)
+    if not isinstance(size, int):
+        raise RuntimeError(
+            f"Cannot record the capacity of disk backend {backend_name}: no integer "
+            "max_cache_size (lmcache internals changed?)"
+        )
+    return size
 
 
 def _disk_pools(backend: Any, instance_id: str, backend_name: str) -> list[dict[str, Any]]:

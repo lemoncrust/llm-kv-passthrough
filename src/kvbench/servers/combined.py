@@ -206,6 +206,12 @@ class CombinedServer:
                 full_chunks=num_tokens // self.chunk_size,
                 chunk_size=self.chunk_size,
             )
+            if spans.get_tracer() is not None:
+                # The request's input as the KV stack identifies it, whatever
+                # the cache later holds or serves.
+                sp.set(
+                    input_chunks=[c._asdict() for c in self.kv.chunk_identities(tokens)]
+                )
 
         # Ask the KV stack how much of the sequence is already cached
         with spans.span("kv.lookup", tokens=num_tokens) as sp:

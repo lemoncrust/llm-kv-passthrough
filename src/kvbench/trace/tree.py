@@ -16,8 +16,8 @@ the request that caused it. This module rebuilds the trees for analysis:
                                 decode [decode.step ...], response.end
 
 Requests without a conversation id each form a single-turn conversation
-(conversation_id None). Roots that are not requests (backend_info marks,
-I/O that could not be attributed) are kept as ``orphans`` so nothing in
+(conversation_id None). Roots that are not requests (the setup marks
+kv.stack_info and lmcache.backend_info, I/O that could not be attributed) are kept as ``orphans`` so nothing in
 the file is silently dropped.
 
 Use `load(path)` for Python analysis; `kvbench trace tree` dumps the same
