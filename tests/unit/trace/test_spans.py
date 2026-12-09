@@ -155,31 +155,6 @@ class TestContextPropagation:
         assert by["lmcache.write_file"]["trace_id"] == "t"
         assert tracer.bound("chunk-key") is None
 
-    def test_queued_binding_keeps_concurrent_requests_apart(self, tracer):
-        # Two requests read the same chunk file at once: each read finds its own get.
-        a = tracer.start("lmcache.get", parent=tracer.start("request", parent=None, trace_id="a"))
-        b = tracer.start("lmcache.get", parent=tracer.start("request", parent=None, trace_id="b"))
-        tracer.bind_queued(("read", "f"), a)
-        tracer.bind_queued(("read", "f"), b)
-        assert tracer.unbind_queued(("read", "f")) is a
-        assert tracer.unbind_queued(("read", "f")) is b
-        assert tracer.unbind_queued(("read", "f")) is None
-
-    def test_queued_binding_same_request_rebind_wins_and_ended_is_skipped(self, tracer):
-        outer = tracer.start("lmcache.batched_get", parent=None, trace_id="a")
-        inner = tracer.start("lmcache.get", parent=outer)
-        tracer.bind_queued(("read", "f"), outer)
-        tracer.bind_queued(("read", "f"), inner)  # same request: replaces outer
-        assert tracer.unbind_queued(("read", "f")) is inner
-        assert tracer.unbind_queued(("read", "f")) is None
-
-        stale = tracer.start("lmcache.get", parent=None, trace_id="x")
-        tracer.end(stale)  # its read never ran
-        live = tracer.start("lmcache.get", parent=None, trace_id="y")
-        tracer.bind_queued(("read", "g"), stale)
-        tracer.bind_queued(("read", "g"), live)
-        assert tracer.unbind_queued(("read", "g")) is live
-
 
 class TestFailureModes:
     def test_exception_is_recorded_and_reraised(self, tracer):

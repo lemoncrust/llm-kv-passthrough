@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import threading
@@ -35,6 +36,20 @@ class FakeKey:
         return f"key-{self.chunk_hash}"
 
 
+class FakeWorkerExecutor:
+    """LMCache's AsyncPQThreadPoolExecutor in the one way the hooks care about: a job runs on a thread
+    of its own pool, not in the submitter's context."""
+
+    max_workers = 3
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="lmcache-worker")
+
+    async def submit_job(self, fn, *args, priority=0, **kwargs):  # noqa: ARG002
+        # run_in_executor, unlike asyncio.to_thread, does not copy the caller's context
+        return await asyncio.get_running_loop().run_in_executor(self._pool, functools.partial(fn, *args, **kwargs))
+
+
 class FakeDiskBackend:
     """Duck-typed LocalDiskBackend: puts write files on a worker thread."""
 
@@ -45,9 +60,9 @@ class FakeDiskBackend:
     def __init__(self) -> None:
         self.store: dict[str, FakeMemoryObj] = {}
         self.writer_threads: list[threading.Thread] = []
-        # the pool capacities LocalDiskBackend exposes; distinct so a swap shows
-        self.disk_worker = SimpleNamespace(executor=SimpleNamespace(max_workers=3))
-        self._read_thread_pool = SimpleNamespace(_max_workers=5)
+        # the pool capacities LocalDiskBackend exposes (3 and 5); distinct so a swap shows
+        self.disk_worker = SimpleNamespace(executor=FakeWorkerExecutor())
+        self._read_thread_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="disk-read")
 
     def _key_to_path(self, key) -> str:
         return f"/fake/{key.to_string()}.pt"
@@ -76,15 +91,8 @@ class FakeDiskBackend:
 
     def get_blocking(self, key):
         obj = self.store.get(str(key))
-        if obj is not None:
-            # like LocalDiskBackend, perform the read off the calling thread
-            t = threading.Thread(
-                target=self.read_file,
-                args=(key, obj.byte_array, self._key_to_path(key)),
-                name="lmcache-reader",
-            )
-            t.start()
-            t.join()
+        if obj is not None:  # like LocalDiskBackend, read on the calling thread
+            self.read_file(key, obj.byte_array, self._key_to_path(key))
         return obj
 
     def batched_get_blocking(self, keys):
@@ -159,9 +167,14 @@ class PooledDiskBackend(FakeDiskBackend):
 
     def __init__(self) -> None:
         super().__init__()
-        self._read_thread_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="disk-read")
+        # (entered, release): the next blocking batch's reads set entered, then wait for release before reading
+        self.hold_next_batch: tuple[threading.Event, threading.Event] | None = None
 
-    def _read(self, key):
+    def _read(self, key, hold=None):
+        if hold is not None:
+            entered, release = hold
+            entered.set()
+            assert release.wait(timeout=5)
         obj = self.store.get(str(key))
         if obj is not None:
             self.read_file(key, obj.byte_array, self._key_to_path(key))
@@ -173,10 +186,11 @@ class PooledDiskBackend(FakeDiskBackend):
     def batched_get_blocking(self, keys):
         if len(keys) <= 1:
             return [self.get_blocking(key) for key in keys]
-        return list(self._read_thread_pool.map(self._read, keys))
+        hold, self.hold_next_batch = self.hold_next_batch, None
+        return list(self._read_thread_pool.map(functools.partial(self._read, hold=hold), keys))
 
     async def batched_get_non_blocking(self, lookup_id, keys, transfer_spec=None):  # noqa: ARG002
-        return await asyncio.to_thread(lambda: [self._read(key) for key in keys])
+        return await self.disk_worker.executor.submit_job(lambda: [self._read(key) for key in keys], priority=0)
 
 
 class FakeStorageManager:
@@ -478,8 +492,7 @@ class TestReadPath:
         hit = next(g for g in gets if g["attrs"]["hit"])
         (read_span,) = by_name["lmcache.read_file"]
         assert read_span["parent_id"] == hit["span_id"]
-        assert read_span["thread"] == "lmcache-reader" and read_span["trace_id"] == "t"
-        assert tracer.bound(("read", disk._key_to_path(FakeKey(3)))) is None  # consumed
+        assert read_span["thread"] == threading.current_thread().name and read_span["trace_id"] == "t"
         assert read_span["attrs"]["bytes"] == 32 and read_span["attrs"]["path"].endswith("@3.pt")
         assert read_span["attrs"]["chunk_hash"] == 3 and read_span["attrs"]["rank"] == 0
         assert tracer.counters[("io", "read", "FakeDiskBackend")] == [1, 32]
@@ -539,6 +552,44 @@ class TestPools:
         assert [r["attrs"]["pool_id"] for r in reads] == [
             "kvbench-r0/LocalDiskBackend/disk_read"
         ] * 2 + ["kvbench-r1/LocalDiskBackend/disk_read"] * 2
+
+    def test_concurrent_requests_reading_one_chunk_each_keep_their_own_reads(self, tracer):
+        # Request a hands its reads to the pool first, but they run only after request b's read the same files.
+        disk = self._stored(tracer, [1, 2])
+        entered, release = threading.Event(), threading.Event()
+        disk.hold_next_batch = (entered, release)
+
+        def request_a():
+            with spans.root("request", trace_id="a"), spans.span("rank.retrieve"):
+                disk.batched_get_blocking([FakeKey(1), FakeKey(2)])
+
+        thread_a = threading.Thread(target=request_a)
+        thread_a.start()
+        assert entered.wait(timeout=5)
+        with spans.root("request", trace_id="b"), spans.span("rank.retrieve"):
+            disk.batched_get_blocking([FakeKey(1), FakeKey(2)])
+        release.set()
+        thread_a.join()
+
+        recs = read(tracer)
+        get_id_by_trace = {r["trace_id"]: r["span_id"] for r in recs if r["name"] == "lmcache.batched_get"}
+        reads = [r for r in recs if r["name"] == "lmcache.read_file"]
+        assert sorted((r["trace_id"], r["attrs"]["chunk_hash"]) for r in reads) == [
+            ("a", 1),
+            ("a", 2),
+            ("b", 1),
+            ("b", 2),
+        ]
+        assert all(r["parent_id"] == get_id_by_trace[r["trace_id"]] for r in reads)
+        # a's reads ran after b's get had returned, so each read is under the get that waited for it
+        get_end_b = next(r for r in recs if r["name"] == "lmcache.batched_get" and r["trace_id"] == "b")
+        assert all(r["start_ms"] >= get_end_b["start_ms"] + get_end_b["dur_ms"] for r in reads if r["trace_id"] == "a")
+
+    def test_missing_job_surface_raises(self, tracer):
+        disk = FakeDiskBackend()
+        disk.disk_worker.executor = SimpleNamespace(max_workers=3)  # its pool capacity, but no submit_job
+        with pytest.raises(RuntimeError, match="request context into the pools of disk backend LocalDiskBackend"):
+            install_lmcache_trace(FakeEngine({"LocalDiskBackend": disk}), tracer, instance_id=INSTANCE, rank=0)
 
     def test_read_no_get_requested_has_no_pool(self, tracer):
         disk = self._stored(tracer, [1])

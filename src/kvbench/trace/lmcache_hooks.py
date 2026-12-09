@@ -93,6 +93,7 @@ install_lmcache_trace() fails loudly if the expected surface is missing.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 from typing import Any
 
@@ -202,18 +203,6 @@ def _target_path(backend: Any, key: Any) -> str | None:
         return None
 
 
-def _bind_reads(backend: Any, tracer: Tracer, keys: Any, parent: Any) -> None:
-    """Attach the upcoming file reads for ``keys`` to ``parent``.
-
-    LocalDiskBackend performs reads on its own threads; binding by target
-    path lets the read_file hook find the get that requested them.
-    """
-    for key in keys:
-        path = _target_path(backend, key)
-        if path is not None:
-            tracer.bind_queued(("read", path), parent)
-
-
 def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> None:
     """Wrap key-level operations on a backend instance."""
     tier = tier_attrs["tier"]
@@ -239,7 +228,6 @@ def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> N
 
     def traced_get_blocking(key, *args, **kwargs):  # type: ignore[no-untyped-def]
         with spans.span("lmcache.get", **tier_attrs, chunk_hash=_chunk_hash(key)) as sp:
-            _bind_reads(backend, tracer, [key], sp)
             result = orig_get(key, *args, **kwargs)
             size = _obj_size(result) if result is not None else 0
             sp.set(hit=result is not None, bytes=size)
@@ -305,7 +293,6 @@ def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> N
         def traced_batched_get_blocking(keys, *args, **kwargs):  # type: ignore[no-untyped-def]
             n = len(keys) if hasattr(keys, "__len__") else None
             with spans.span("lmcache.batched_get", **tier_attrs, n=n, blocking=True) as sp:
-                _bind_reads(backend, tracer, keys, sp)
                 result = orig_batched_get_blocking(keys, *args, **kwargs)
                 objs = [o for o in (result or []) if o is not None]
                 size = sum(filter(None, (_obj_size(o) for o in objs)))
@@ -321,8 +308,6 @@ def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> N
 
         async def traced_batched_get_non_blocking(*args, **kwargs):  # type: ignore[no-untyped-def]
             with spans.span("lmcache.batched_get", **tier_attrs, blocking=False) as sp:
-                keys = kwargs.get("keys", args[1] if len(args) > 1 else [])
-                _bind_reads(backend, tracer, keys, sp)
                 result = await orig_batched_get(*args, **kwargs)
                 objs = [o for o in (result or []) if o is not None]
                 size = sum(filter(None, (_obj_size(o) for o in objs)))
@@ -391,8 +376,8 @@ def _read_pool_role(get_span: Any) -> str | None:
 
     LocalDiskBackend.get_blocking reads on the calling thread; a blocking
     batched get of 2+ chunks maps the reads onto its read thread pool, and
-    of 0-1 chunks goes through get_blocking, whose span then holds the
-    read's binding; the non-blocking batched get submits one job to the disk
+    of 0-1 chunks goes through get_blocking, whose span is then the current
+    one; the non-blocking batched get submits one job to the disk
     worker. None when no get requested the read.
     """
     if get_span is None:
@@ -434,12 +419,14 @@ def _wrap_disk_io(
         return result
 
     def traced_read_file(key, buffer, path, *args, **kwargs):  # type: ignore[no-untyped-def]
-        parent = tracer.unbind_queued(("read", str(path)))
+        # The get that requested the read is the current span, on whichever thread the read runs
+        # (_run_jobs_in_submitter_context).
+        parent = spans.current()
         role = _read_pool_role(parent)
         pool = {"pool_id": role_to_pool_id[role]} if role is not None else {}
         with spans.span(
             "lmcache.read_file",
-            parent=parent if parent is not None else spans.current(),
+            parent=parent,
             **tier_attrs,
             chunk_hash=_chunk_hash(key),
             path=str(path),
@@ -452,6 +439,37 @@ def _wrap_disk_io(
 
     backend.write_file = traced_write_file
     backend.read_file = traced_read_file
+    _run_jobs_in_submitter_context(backend, tier_attrs["backend_name"])
+
+
+def _run_jobs_in_submitter_context(backend: Any, backend_name: str) -> None:
+    """Run every job of the disk backend's two pools in a copy of the submitting thread's context.
+
+    So the span current where LMCache hands a read (or write) to a pool is current again where the job
+    runs: a read nests under the get that waited for it, even when two requests read one chunk file at
+    the same time. The read thread pool's map() calls submit() per item;
+    the disk worker's jobs run under long-lived worker coroutines, whose own context asyncio.to_thread
+    would copy instead.
+    """
+    try:
+        read_pool = backend._read_thread_pool
+        worker_executor = backend.disk_worker.executor
+        orig_submit = read_pool.submit
+        orig_submit_job = worker_executor.submit_job
+    except AttributeError as e:
+        raise RuntimeError(
+            f"Cannot carry request context into the pools of disk backend {backend_name}: {e} "
+            "(lmcache internals changed?)"
+        ) from e
+
+    def submit_in_context(fn, /, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return orig_submit(contextvars.copy_context().run, fn, *args, **kwargs)
+
+    async def submit_job_in_context(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return await orig_submit_job(contextvars.copy_context().run, fn, *args, **kwargs)
+
+    read_pool.submit = submit_in_context
+    worker_executor.submit_job = submit_job_in_context
 
 
 # --- Filesystem calls under write_file / read_file / evict ------------------
