@@ -18,8 +18,16 @@ same seam LMCache's own AuditBackend uses:
   ``error``.
 - LocalDiskBackend.write_file / read_file -> ``lmcache.write_file`` /
   ``lmcache.read_file``: one chunk file written or read (path, bytes,
-  duration, ``pool_id``). The Python filesystem calls they make nest under
-  them as ``fs.*`` spans.
+  duration, ``pool_id``, ``chunk_hash``: a write's from the put that
+  scheduled it). The Python filesystem calls they make nest under them as
+  ``fs.*`` spans.
+
+Each of these spans names its backend by ``tier`` (class name),
+``backend_name`` and ``rank``, the same three its ``lmcache.backend_info``
+carries, so an operation identifies its tier wherever it nests.
+
+The outcomes of a store and of a lookup are observed by
+`kvbench.trace.lmcache_outcomes`, whose hooks this module installs too.
 
 Every backend of the engine, wrapped or not, is declared once by a root
 ``lmcache.backend_info`` mark: ``tier`` (class name), ``backend_name``,
@@ -70,7 +78,7 @@ object). Reading those spans:
   any request, and are not pressure evictions.
 
 Spans nest under whatever request step is current on the calling thread
-(contains under kv.lookup, block_map/get under rank.retrieve, put and
+(contains under rank.lookup, block_map/get under rank.retrieve, put and
 evict under rank.store). The file I/O itself runs on LMCache's own worker
 threads, which carry no context: at put submission (and at get time) each
 chunk's file path is bound to the put/get span, and the write_file /
@@ -88,7 +96,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from kvbench.trace import fs_hooks, spans
+from kvbench.trace import fs_hooks, lmcache_outcomes, spans
 from kvbench.trace.spans import Tracer
 
 logger = logging.getLogger(__name__)
@@ -114,8 +122,9 @@ def install_lmcache_trace(
 
     Raises:
         RuntimeError: If the engine does not expose the expected
-            storage_manager/storage_backends surface, or a CPU or disk
-            backend does not expose its capacity or pools.
+            storage_manager/storage_backends surface, a CPU or disk
+            backend does not expose its capacity or pools, or the surface
+            store and lookup outcomes are observed on is missing.
     """
     storage_manager = getattr(engine, "storage_manager", None)
     backends = getattr(storage_manager, "storage_backends", None)
@@ -124,6 +133,7 @@ def install_lmcache_trace(
             "Cannot install KV trace hooks: LMCache engine has no "
             "storage_manager.storage_backends (lmcache internals changed?)"
         )
+    lmcache_outcomes.install(storage_manager)
 
     wrapped: list[str] = []
     for name, backend in backends.items():
@@ -155,14 +165,15 @@ def install_lmcache_trace(
         )
         if tier == "LocalCPUBackend" and not trace_cpu_tier:
             continue
-        _wrap_logical(backend, tier, tracer)
+        tier_attrs = {"tier": tier, "backend_name": name, "rank": rank}
+        _wrap_logical(backend, tier_attrs, tracer)
         if pools:
-            _wrap_disk_io(backend, tier, tracer, {p["role"]: p["pool_id"] for p in pools})
+            _wrap_disk_io(backend, tier_attrs, tracer, {p["role"]: p["pool_id"] for p in pools})
             fs_hooks.install(_fs_traced, _unlink_traced)
         wrapped.append(name)
         logger.info(f"KV trace hooks installed on backend {name} ({tier})")
 
-    _wrap_block_mapping(storage_manager, tracer)
+    _wrap_block_mapping(storage_manager, tracer, rank)
     return wrapped
 
 
@@ -203,8 +214,9 @@ def _bind_reads(backend: Any, tracer: Tracer, keys: Any, parent: Any) -> None:
             tracer.bind_queued(("read", path), parent)
 
 
-def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
+def _wrap_logical(backend: Any, tier_attrs: dict[str, Any], tracer: Tracer) -> None:
     """Wrap key-level operations on a backend instance."""
+    tier = tier_attrs["tier"]
     orig_put = backend.batched_submit_put_task
     orig_get = backend.get_blocking
     orig_contains = backend.contains
@@ -214,7 +226,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
         for key, obj in zip(keys, memory_objs, strict=False):
             size = _obj_size(obj)
             chunk_hash = _chunk_hash(key)
-            put = tracer.mark("lmcache.put", tier=tier, chunk_hash=chunk_hash, bytes=size)
+            put = tracer.mark("lmcache.put", **tier_attrs, chunk_hash=chunk_hash, bytes=size)
             tracer.count("logical", "put", tier, size)
             # The write happens later on an LMCache worker thread; let it
             # find this put by the path it will write, and let a future
@@ -226,7 +238,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
         return orig_put(keys, memory_objs, *args, **kwargs)
 
     def traced_get_blocking(key, *args, **kwargs):  # type: ignore[no-untyped-def]
-        with spans.span("lmcache.get", tier=tier, chunk_hash=_chunk_hash(key)) as sp:
+        with spans.span("lmcache.get", **tier_attrs, chunk_hash=_chunk_hash(key)) as sp:
             _bind_reads(backend, tracer, [key], sp)
             result = orig_get(key, *args, **kwargs)
             size = _obj_size(result) if result is not None else 0
@@ -236,14 +248,14 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
 
     def traced_contains(key, *args, **kwargs):  # type: ignore[no-untyped-def]
         result = orig_contains(key, *args, **kwargs)
-        tracer.mark("lmcache.contains", tier=tier, chunk_hash=_chunk_hash(key), hit=bool(result))
+        tracer.mark("lmcache.contains", **tier_attrs, chunk_hash=_chunk_hash(key), hit=bool(result))
         tracer.count("logical", "contains", tier)
         return result
 
     def traced_remove(key, *args, **kwargs):  # type: ignore[no-untyped-def]
         chunk_hash = _chunk_hash(key)
         owner = tracer.unbind(("owner", tier, chunk_hash))
-        with spans.span("lmcache.evict", tier=tier, chunk_hash=chunk_hash) as sp:
+        with spans.span("lmcache.evict", **tier_attrs, chunk_hash=chunk_hash) as sp:
             result = orig_remove(key, *args, **kwargs)
             sp.set(removed=bool(result))
             if owner is not None:
@@ -263,7 +275,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
             result = orig_batched_contains(keys, *args, **kwargs)
             tracer.mark(
                 "lmcache.batched_contains",
-                tier=tier,
+                **tier_attrs,
                 n=len(keys) if hasattr(keys, "__len__") else None,
                 hit_chunks=int(result) if isinstance(result, int) else bool(result),
             )
@@ -278,7 +290,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
     if orig_clear is not None:
 
         def traced_clear(*args, **kwargs):  # type: ignore[no-untyped-def]
-            with spans.span("lmcache.clear", tier=tier) as sp:
+            with spans.span("lmcache.clear", **tier_attrs) as sp:
                 result = orig_clear(*args, **kwargs)
                 if isinstance(result, int):
                     sp.set(tokens=result)
@@ -292,7 +304,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
 
         def traced_batched_get_blocking(keys, *args, **kwargs):  # type: ignore[no-untyped-def]
             n = len(keys) if hasattr(keys, "__len__") else None
-            with spans.span("lmcache.batched_get", tier=tier, n=n, blocking=True) as sp:
+            with spans.span("lmcache.batched_get", **tier_attrs, n=n, blocking=True) as sp:
                 _bind_reads(backend, tracer, keys, sp)
                 result = orig_batched_get_blocking(keys, *args, **kwargs)
                 objs = [o for o in (result or []) if o is not None]
@@ -308,7 +320,7 @@ def _wrap_logical(backend: Any, tier: str, tracer: Tracer) -> None:
     if orig_batched_get is not None:
 
         async def traced_batched_get_non_blocking(*args, **kwargs):  # type: ignore[no-untyped-def]
-            with spans.span("lmcache.batched_get", tier=tier, blocking=False) as sp:
+            with spans.span("lmcache.batched_get", **tier_attrs, blocking=False) as sp:
                 keys = kwargs.get("keys", args[1] if len(args) > 1 else [])
                 _bind_reads(backend, tracer, keys, sp)
                 result = await orig_batched_get(*args, **kwargs)
@@ -392,8 +404,11 @@ def _read_pool_role(get_span: Any) -> str | None:
     return None
 
 
-def _wrap_disk_io(backend: Any, tier: str, tracer: Tracer, role_to_pool_id: dict[str, str]) -> None:
+def _wrap_disk_io(
+    backend: Any, tier_attrs: dict[str, Any], tracer: Tracer, role_to_pool_id: dict[str, str]
+) -> None:
     """Wrap physical file I/O on a LocalDiskBackend-shaped instance."""
+    tier = tier_attrs["tier"]
     orig_write_file = backend.write_file
     orig_read_file = backend.read_file
     _UNLINK_TIERS.add(tier)
@@ -403,10 +418,13 @@ def _wrap_disk_io(backend: Any, tier: str, tracer: Tracer, role_to_pool_id: dict
         # attach to the put that scheduled this path (falls back to the
         # current span, or a root of its own).
         parent = tracer.unbind(("write", str(path)))
+        # The put that scheduled the write knows its chunk; the call does not.
+        chunk = {"chunk_hash": parent.attrs["chunk_hash"]} if parent is not None else {}
         with spans.span(
             "lmcache.write_file",
             parent=parent if parent is not None else spans.current(),
-            tier=tier,
+            **tier_attrs,
+            **chunk,
             path=str(path),
             bytes=len(buffer),
             pool_id=role_to_pool_id["disk_worker"],  # its only caller is a disk worker put job
@@ -422,7 +440,8 @@ def _wrap_disk_io(backend: Any, tier: str, tracer: Tracer, role_to_pool_id: dict
         with spans.span(
             "lmcache.read_file",
             parent=parent if parent is not None else spans.current(),
-            tier=tier,
+            **tier_attrs,
+            chunk_hash=_chunk_hash(key),
             path=str(path),
             bytes=len(buffer),
             **pool,
@@ -457,7 +476,7 @@ def _unlink_traced() -> bool:
     return cur is not None and cur.name == "lmcache.evict" and cur.attrs.get("tier") in _UNLINK_TIERS
 
 
-def _wrap_block_mapping(storage_manager: Any, tracer: Tracer) -> None:
+def _wrap_block_mapping(storage_manager: Any, tracer: Tracer, rank: int) -> None:
     """Wrap StorageManager.get_block_mapping to record per-tier chunk serving.
 
     get_block_mapping is called once per retrieve and assigns a contiguous
@@ -475,6 +494,7 @@ def _wrap_block_mapping(storage_manager: Any, tracer: Tracer) -> None:
             tracer.mark(
                 "lmcache.block_map",
                 tier=tier_name,
+                rank=rank,
                 n=len(blocks),
                 token_start=blocks[0][1],
                 token_end=blocks[-1][2],

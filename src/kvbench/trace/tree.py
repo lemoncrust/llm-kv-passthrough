@@ -8,7 +8,8 @@ the request that caused it. This module rebuilds the trees for analysis:
     Trace
     └── Conversation            synthesized from requests sharing a
         └── Turn (request)      conversation_id, ordered by turn_index
-            └── Node tree       tokenize, kv.lookup, kv.retrieve [rank.retrieve
+            └── Node tree       tokenize, kv.lookup [rank.lookup
+                                [lmcache.contains ...]], kv.retrieve [rank.retrieve
                                 [lmcache.block_map, lmcache.batched_get
                                 [lmcache.read_file ...]]], prefill.compute,
                                 kv.store [rank.store [lmcache.put

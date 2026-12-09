@@ -414,6 +414,30 @@ class TestTracing:
         )
         assert by["tokenize"]["attrs"]["input_chunks"] == cold["attrs"]["input_chunks"]
 
+    async def test_each_kv_span_is_handed_to_its_stack_operation(self, tracer) -> None:
+        class MarkingStack(FakeKVStack):
+            """Marks the span it is handed with the operation that received it."""
+
+            async def lookup(self, tokens, trace_span=None):
+                trace_span.set(handed_to="lookup")
+                return await super().lookup(tokens)
+
+            async def retrieve(self, tokens, trace_span=None):
+                trace_span.set(handed_to="retrieve")
+                return await super().retrieve(tokens)
+
+            async def store(self, tokens, skip_leading=0, trace_span=None):
+                trace_span.set(handed_to="store")
+                await super().store(tokens, skip_leading)
+
+        server = CombinedServer(config=KVBenchConfig(instance_id="test-trace"), kv=MarkingStack(chunk_size=16))
+        # a longer second prompt sharing the first's prefix: lookup, retrieve and store all run
+        await server.chat_completions(self.make_request(self.LONG_PROMPT, max_tokens=1))
+        await server.chat_completions(self.make_request(self.LONG_PROMPT * 2, max_tokens=1))
+
+        handed = {(r["name"], r["attrs"].get("handed_to")) for r in self.spans_of(tracer) if r["name"].startswith("kv.")}
+        assert handed == {("kv.lookup", "lookup"), ("kv.retrieve", "retrieve"), ("kv.store", "store")}
+
     async def test_streaming_marks_first_chunk_before_decode(
         self, server: CombinedServer, tracer
     ) -> None:

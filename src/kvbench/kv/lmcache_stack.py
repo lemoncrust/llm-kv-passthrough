@@ -21,6 +21,21 @@ When tracing, the stack records its setup once as a root ``kv.stack_info``
 mark: ``rank_count`` (the TP size, one engine per rank), ``tokens_per_chunk``
 and ``kv_bytes_per_token_per_rank``. Each engine's backends are declared by
 the hooks (`kvbench.trace.lmcache_hooks`).
+
+Each operation opens one span per rank it runs on: ``rank.lookup`` (rank 0
+only: the lookup asks rank 0's engine, and its answer is the one every rank
+acts on), ``rank.retrieve`` and ``rank.store`` (every rank). When the caller
+passes its own span as ``trace_span``, the stack records on it the
+``requested_chunks`` ([{chunk_index, chunk_hash, token_count}], full chunks
+only) and the positions in that list the operation achieved: a lookup's
+``hit_entry_indices`` (the prefix the engine reports), a retrieve's
+``retrieved_entry_indices`` and a store's ``stored_entry_indices``, each
+the chunks EVERY rank retrieved or stored, since a chunk is usable only
+with all its shards. Each rank span records its own result as positions in
+the same list: ``retrieved_entry_indices`` (from the engine's returned
+mask), ``stored_entry_indices`` (satisfied chunks, already resident ones
+included; see `kvbench.trace.lmcache_outcomes`), and on ``rank.lookup``
+``hits`` [{entry_index, backend_name}], the backend that serves each hit.
 """
 
 from __future__ import annotations
@@ -31,7 +46,8 @@ from typing import TYPE_CHECKING, Any
 
 from kvbench.core.models import get_model_profile
 from kvbench.kv.base import ChunkIdentity, KVStack, KVStackStats
-from kvbench.trace import spans
+from kvbench.trace import lmcache_outcomes, spans
+from kvbench.trace.lmcache_hooks import install_lmcache_trace
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -179,8 +195,6 @@ class LMCacheStack(KVStack):
             self._connectors.append(connector)
 
             if self._tracer is not None:
-                from kvbench.trace.lmcache_hooks import install_lmcache_trace
-
                 wrapped = install_lmcache_trace(
                     engine,
                     self._tracer,
@@ -226,17 +240,56 @@ class LMCacheStack(KVStack):
             raise RuntimeError("LMCacheStack not started; call start() first")
         return self._engine
 
-    async def lookup(self, tokens: list[int]) -> int:
+    def _requested(self, tokens: list[int], first_token: int = 0) -> list[ChunkIdentity] | None:
+        """The chunks an operation on ``tokens`` asks for, from ``first_token`` on.
+
+        None when not tracing: nothing records them.
+        """
+        if self._tracer is None:
+            return None
+        chunk_size = self.chunk_size
+        return [
+            c for c in self.chunk_identities(tokens) if c.chunk_index * chunk_size >= first_token
+        ]
+
+    async def lookup(self, tokens: list[int], trace_span: spans.Span | None = None) -> int:
         engine = self._require_engine()
         try:
-            hit = await asyncio.to_thread(engine.lookup, tokens)
+            hit = await asyncio.to_thread(self._lookup_sync, engine, tokens)
         except Exception:
             self.stats.errors += 1
             raise
         self.stats.lookups += 1
         self.stats.lookup_tokens += len(tokens)
         self.stats.hit_tokens += hit
-        return int(hit)
+        requested = self._requested(tokens)
+        if trace_span is not None and requested is not None:
+            chunk_size = self.chunk_size
+            trace_span.set(
+                requested_chunks=[c._asdict() for c in requested],
+                # The engine reports the end of the cached prefix.
+                hit_entry_indices=[
+                    position
+                    for position, c in enumerate(requested)
+                    if c.chunk_index * chunk_size + c.token_count <= hit
+                ],
+            )
+        return hit
+
+    def _lookup_sync(self, engine: Any, tokens: list[int]) -> int:
+        with (
+            spans.span("rank.lookup", rank=0, tokens=len(tokens)) as sp,
+            lmcache_outcomes.recording_lookup_tiers() as tiers,
+        ):
+            hit = int(engine.lookup(tokens))
+            if tiers.hits is not None:
+                sp.set(
+                    hits=[
+                        {"entry_index": position, "backend_name": backend_name}
+                        for position, backend_name in tiers.hits
+                    ]
+                )
+        return hit
 
     def chunk_identities(self, tokens: list[int]) -> list[ChunkIdentity]:
         # Every rank's engine hashes the same prefix to the same value (the
@@ -251,15 +304,18 @@ class LMCacheStack(KVStack):
             for start, end, chunk_hash in token_database.process_tokens(tokens, make_key=False)
         ]
 
-    async def store(self, tokens: list[int], skip_leading: int = 0) -> None:
+    async def store(
+        self, tokens: list[int], skip_leading: int = 0, trace_span: spans.Span | None = None
+    ) -> None:
         self._require_engine()
+        requested = self._requested(tokens, first_token=skip_leading)
         try:
             # All TP ranks store their shard concurrently, as real vLLM
             # workers do.
-            await asyncio.gather(
+            rank_stored = await asyncio.gather(
                 *(
                     asyncio.to_thread(
-                        self._store_sync, rank, engine, connector, tokens, skip_leading
+                        self._store_sync, rank, engine, connector, tokens, skip_leading, requested
                     )
                     for rank, (engine, connector) in enumerate(
                         zip(self._engines, self._connectors, strict=True)
@@ -271,13 +327,29 @@ class LMCacheStack(KVStack):
             raise
         self.stats.stores += 1
         self.stats.stored_tokens += len(tokens) - skip_leading
+        if trace_span is not None and requested is not None:
+            trace_span.set(
+                requested_chunks=[c._asdict() for c in requested],
+                stored_entry_indices=_on_every_rank(rank_stored),
+            )
 
     def _store_sync(
-        self, rank: int, engine: Any, connector: Any, tokens: list[int], skip_leading: int
-    ) -> None:
+        self,
+        rank: int,
+        engine: Any,
+        connector: Any,
+        tokens: list[int],
+        skip_leading: int,
+        requested: list[ChunkIdentity] | None,
+    ) -> list[int] | None:
         import torch
 
-        with spans.span("rank.store", rank=rank, tokens=len(tokens), skip_leading=skip_leading):
+        with (
+            spans.span(
+                "rank.store", rank=rank, tokens=len(tokens), skip_leading=skip_leading
+            ) as sp,
+            lmcache_outcomes.recording_store_admissions() as admissions,
+        ):
             mask = None
             if skip_leading > 0:
                 mask = torch.ones(len(tokens), dtype=torch.bool)
@@ -286,27 +358,51 @@ class LMCacheStack(KVStack):
             engine.store(
                 torch.tensor(tokens, dtype=torch.int64), mask=mask, kv_source=kv_source
             )
+            if requested is None:
+                return None
+            stored = [
+                position
+                for position, c in enumerate(requested)
+                if admissions.satisfied(c.chunk_hash)
+            ]
+            sp.set(stored_entry_indices=stored)
+        return stored
 
-    async def retrieve(self, tokens: list[int]) -> int:
+    async def retrieve(self, tokens: list[int], trace_span: spans.Span | None = None) -> int:
         self._require_engine()
+        requested = self._requested(tokens)
         try:
             results = await asyncio.gather(
                 *(
-                    asyncio.to_thread(self._retrieve_sync, rank, engine, connector, tokens)
+                    asyncio.to_thread(
+                        self._retrieve_sync, rank, engine, connector, tokens, requested
+                    )
                     for rank, (engine, connector) in enumerate(
                         zip(self._engines, self._connectors, strict=True)
                     )
                 )
             )
-            retrieved = results[0] if results else 0
+            retrieved = results[0][0] if results else 0
         except Exception:
             self.stats.errors += 1
             raise
         self.stats.retrieves += 1
         self.stats.retrieved_tokens += retrieved
+        if trace_span is not None and requested is not None:
+            trace_span.set(
+                requested_chunks=[c._asdict() for c in requested],
+                retrieved_entry_indices=_on_every_rank([positions for _, positions in results]),
+            )
         return retrieved
 
-    def _retrieve_sync(self, rank: int, engine: Any, connector: Any, tokens: list[int]) -> int:
+    def _retrieve_sync(
+        self,
+        rank: int,
+        engine: Any,
+        connector: Any,
+        tokens: list[int],
+        requested: list[ChunkIdentity] | None,
+    ) -> tuple[int, list[int] | None]:
         import torch
 
         with spans.span("rank.retrieve", rank=rank, tokens=len(tokens)) as sp:
@@ -314,7 +410,17 @@ class LMCacheStack(KVStack):
             ret_mask = engine.retrieve(torch.tensor(tokens, dtype=torch.int64), kv_dest=kv_dest)
             retrieved = int(ret_mask.sum())
             sp.set(retrieved_tokens=retrieved)
-        return retrieved
+            if requested is None:
+                return retrieved, None
+            chunk_size = self.chunk_size
+            # The mask marks each token retrieved; a chunk counts when all of its tokens are.
+            positions = []
+            for position, c in enumerate(requested):
+                start = c.chunk_index * chunk_size
+                if bool(ret_mask[start : start + c.token_count].all()):
+                    positions.append(position)
+            sp.set(retrieved_entry_indices=positions)
+        return retrieved, positions
 
     def capacity_info(self) -> dict[str, Any]:
         """Report configured tier capacities and KV sizing for this stack.
@@ -428,3 +534,13 @@ class LMCacheStack(KVStack):
             f"model={self.model_profile!r}, "
             f"config_file={str(self.config_file) if self.config_file else None!r})"
         )
+
+
+def _on_every_rank(rank_positions: list[list[int] | None]) -> list[int]:
+    """The requested positions every rank achieved: a chunk is usable only with all its shards."""
+    position_sets = []
+    for positions in rank_positions:
+        if positions is None:
+            raise RuntimeError("A rank recorded no outcome while tracing")
+        position_sets.append(set(positions))
+    return sorted(set.intersection(*position_sets))

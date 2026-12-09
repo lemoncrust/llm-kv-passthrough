@@ -215,14 +215,14 @@ class CombinedServer:
 
         # Ask the KV stack how much of the sequence is already cached
         with spans.span("kv.lookup", tokens=num_tokens) as sp:
-            hit_tokens = await self.kv.lookup(tokens)
+            hit_tokens = await self.kv.lookup(tokens, trace_span=sp)
             sp.set(hit_tokens=hit_tokens, hit_chunks=hit_tokens // self.chunk_size)
         if hit_tokens:
             # Read the cached prefix through the stack (the storage read path)
             with spans.span(
                 "kv.retrieve", tokens=hit_tokens, chunks=hit_tokens // self.chunk_size
             ) as sp:
-                retrieved = await self.kv.retrieve(tokens[:hit_tokens])
+                retrieved = await self.kv.retrieve(tokens[:hit_tokens], trace_span=sp)
                 sp.set(retrieved_tokens=retrieved)
 
         miss_tokens = num_tokens - hit_tokens
@@ -252,8 +252,8 @@ class CombinedServer:
                     tokens=store_end,
                     skip_leading=hit_tokens,
                     chunks=(store_end - hit_tokens) // self.chunk_size,
-                ):
-                    await self.kv.store(tokens[:store_end], skip_leading=hit_tokens)
+                ) as sp:
+                    await self.kv.store(tokens[:store_end], skip_leading=hit_tokens, trace_span=sp)
 
         cache_hits = hit_tokens // self.chunk_size
         cache_misses = (miss_tokens + self.chunk_size - 1) // self.chunk_size

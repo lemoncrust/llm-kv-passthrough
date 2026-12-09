@@ -53,15 +53,22 @@ class FakeDiskBackend:
         return f"/fake/{key.to_string()}.pt"
 
     def batched_submit_put_task(self, keys, memory_objs, transfer_spec=None):  # noqa: ARG002
+        # like LocalDiskBackend: one per-chunk put each
         for key, obj in zip(keys, memory_objs, strict=True):
-            self.store[str(key)] = obj
+            self.submit_put_task(key, obj)
 
-            def write(obj=obj, key=key):
-                self.write_file(obj.byte_array, self._key_to_path(key))
+    def submit_put_task(self, key, obj):
+        self.store[str(key)] = obj
 
-            t = threading.Thread(target=write, name="lmcache-worker")
-            self.writer_threads.append(t)
-            t.start()
+        def write(obj=obj, key=key):
+            self.write_file(obj.byte_array, self._key_to_path(key))
+
+        t = threading.Thread(target=write, name="lmcache-worker")
+        self.writer_threads.append(t)
+        t.start()
+
+    def exists_in_put_tasks(self, key):  # noqa: ARG002
+        return False
 
     def join_writers(self) -> None:
         for t in self.writer_threads:
@@ -119,8 +126,14 @@ class FakeCPUBackend:
 
     def batched_submit_put_task(self, keys, memory_objs, transfer_spec=None):  # noqa: ARG002
         for key, obj in zip(keys, memory_objs, strict=True):
-            self.hot.setdefault(str(key), obj)
-            self.keys.setdefault(str(key), key)
+            self.submit_put_task(key, obj)
+
+    def submit_put_task(self, key, obj):
+        self.hot.setdefault(str(key), obj)
+        self.keys.setdefault(str(key), key)
+
+    def exists_in_put_tasks(self, key):  # noqa: ARG002
+        return False
 
     def get_blocking(self, key):
         return self.hot.get(str(key))
@@ -173,6 +186,16 @@ class FakeStorageManager:
 
     def get_block_mapping(self, chunk_infos):  # noqa: ARG002
         return self._block_mapping
+
+    def batched_contains(self, keys, search_range=None, pin=False):  # noqa: ARG002
+        # like StorageManager: each backend in order serves the next run of the prefix
+        block_mapping = {}
+        for name, backend in self.storage_backends.items():
+            hit_chunks = backend.batched_contains(keys)
+            if hit_chunks:
+                block_mapping[name] = keys[:hit_chunks]
+                keys = keys[hit_chunks:]
+        return sum(len(hit_keys) for hit_keys in block_mapping.values()), block_mapping
 
 
 class FakeEngine:
@@ -297,6 +320,8 @@ class TestInstall:
         assert evict["trace_id"] == "evictor"
         assert evict["attrs"] == {
             "tier": "LocalCPUBackend",
+            "backend_name": "LocalCPUBackend",
+            "rank": 0,
             "chunk_hash": 7,
             "removed": True,
             "owner_trace_id": "owner",
@@ -317,7 +342,7 @@ class TestInstall:
         recs = read(tracer)
         (clear,) = (r for r in recs if r["name"] == "lmcache.clear")
         assert clear["parent_id"] is None
-        assert clear["attrs"] == {"tier": "LocalCPUBackend", "tokens": 512}
+        assert clear["attrs"] == {"tier": "LocalCPUBackend", "backend_name": "LocalCPUBackend", "rank": 0, "tokens": 512}
         evicts = [r for r in recs if r["name"] == "lmcache.evict"]
         assert len(evicts) == 2 and all(e["parent_id"] == clear["span_id"] for e in evicts)
         assert {e["attrs"]["owner_trace_id"] for e in evicts} == {"owner"}
@@ -342,7 +367,8 @@ class TestStorePath:
         assert len(puts) == 2 and len(writes) == 2
         assert all(p["parent_id"] == store.span_id for p in puts)
         assert [p["attrs"]["chunk_hash"] for p in puts] == [1, 2]
-        assert all(p["attrs"] == {"tier": "FakeDiskBackend", "chunk_hash": p["attrs"]["chunk_hash"], "bytes": 1024} for p in puts)
+        disk_tier = {"tier": "FakeDiskBackend", "backend_name": "LocalDiskBackend", "rank": 0}
+        assert all(p["attrs"] == {**disk_tier, "chunk_hash": p["attrs"]["chunk_hash"], "bytes": 1024} for p in puts)
         # the write ran on a foreign thread yet attaches to its put, inside trace "t"
         put_ids = {p["attrs"]["chunk_hash"]: p["span_id"] for p in puts}
         for w in writes:
@@ -351,6 +377,9 @@ class TestStorePath:
             assert w["attrs"]["bytes"] == 1024
             hash_in_path = int(w["attrs"]["path"].split("@")[-1].split(".")[0], 16)
             assert w["parent_id"] == put_ids[hash_in_path]
+            # the write names its chunk, which only the put that scheduled it knew
+            assert w["attrs"]["chunk_hash"] == hash_in_path
+            assert {k: w["attrs"][k] for k in disk_tier} == disk_tier
         assert tracer.bound(("path", "/fake/model@1@0@1.pt")) is None  # consumed
         assert tracer.counters[("logical", "put", "FakeDiskBackend")] == [2, 2048]
         assert tracer.counters[("io", "write", "FakeDiskBackend")] == [2, 2048]
@@ -368,6 +397,8 @@ class TestStorePath:
         assert evict["trace_id"] == "evictor" and evict["parent_id"] == store.span_id
         assert evict["attrs"] == {
             "tier": "FakeDiskBackend",
+            "backend_name": "LocalDiskBackend",
+            "rank": 0,
             "chunk_hash": 7,
             "removed": True,
             "owner_trace_id": "owner",
@@ -392,7 +423,13 @@ class TestReadPath:
         assert [m["attrs"]["hit"] for m in marks] == [True, False]
         (batched,) = [r for r in recs if r["name"] == "lmcache.batched_contains"]
         assert batched["parent_id"] == lookup.span_id
-        assert batched["attrs"] == {"tier": "FakeDiskBackend", "n": 2, "hit_chunks": 1}
+        assert batched["attrs"] == {
+            "tier": "FakeDiskBackend",
+            "backend_name": "LocalDiskBackend",
+            "rank": 0,
+            "n": 2,
+            "hit_chunks": 1,
+        }
 
     def test_batched_get_nests_reads_and_block_map(self, tracer):
         mapping = {
@@ -419,11 +456,20 @@ class TestReadPath:
         cpu = block_maps["LocalCPUBackend"]["attrs"]
         assert (cpu["n"], cpu["token_start"], cpu["token_end"], cpu["n_requested"]) == (2, 0, 512, 3)
         assert cpu["chunk_hashes"] == [1, 2]
+        assert {m["attrs"]["rank"] for m in by_name["lmcache.block_map"]} == {0}
         assert all(m["parent_id"] == retrieve.span_id for m in by_name["lmcache.block_map"])
 
         (bget,) = by_name["lmcache.batched_get"]
         assert bget["parent_id"] == retrieve.span_id
-        assert bget["attrs"] == {"tier": "FakeDiskBackend", "n": 2, "blocking": True, "n_hit": 1, "bytes": 32}
+        assert bget["attrs"] == {
+            "tier": "FakeDiskBackend",
+            "backend_name": "LocalDiskBackend",
+            "rank": 0,
+            "n": 2,
+            "blocking": True,
+            "n_hit": 1,
+            "bytes": 32,
+        }
         # the fake's batched_get calls get_blocking per key (one hit, one miss),
         # and the hit's disk read nests under its get
         gets = by_name["lmcache.get"]
@@ -435,6 +481,7 @@ class TestReadPath:
         assert read_span["thread"] == "lmcache-reader" and read_span["trace_id"] == "t"
         assert tracer.bound(("read", disk._key_to_path(FakeKey(3)))) is None  # consumed
         assert read_span["attrs"]["bytes"] == 32 and read_span["attrs"]["path"].endswith("@3.pt")
+        assert read_span["attrs"]["chunk_hash"] == 3 and read_span["attrs"]["rank"] == 0
         assert tracer.counters[("io", "read", "FakeDiskBackend")] == [1, 32]
 
 
@@ -640,6 +687,8 @@ class TestFsCalls:
         assert unlink["start_ms"] + unlink["dur_ms"] <= evict["start_ms"] + evict["dur_ms"]
         assert evict["attrs"] == {
             "tier": "RealFileDiskBackend",
+            "backend_name": "LocalDiskBackend",
+            "rank": 0,
             "chunk_hash": 1,
             "removed": True,
             "owner_trace_id": "owner",

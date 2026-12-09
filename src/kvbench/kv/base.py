@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from kvbench.trace.spans import Span
+
 
 class ChunkIdentity(NamedTuple):
     """One chunk of a token sequence as the stack keys it.
@@ -83,11 +85,14 @@ class KVStack(abc.ABC):
         """Initialize the stack. Must be called before any KV operation."""
 
     @abc.abstractmethod
-    async def lookup(self, tokens: list[int]) -> int:
+    async def lookup(self, tokens: list[int], trace_span: Span | None = None) -> int:
         """Return the length of the cached token prefix for a sequence.
 
         Args:
             tokens: Full token sequence from position 0.
+            trace_span: The caller's span for this operation. When the stack
+                records traces, it records on it what the operation asked
+                for and achieved; a stack that records nothing ignores it.
 
         Returns:
             Number of leading tokens present in the cache (chunk-aligned,
@@ -95,21 +100,25 @@ class KVStack(abc.ABC):
         """
 
     @abc.abstractmethod
-    async def store(self, tokens: list[int], skip_leading: int = 0) -> None:
+    async def store(
+        self, tokens: list[int], skip_leading: int = 0, trace_span: Span | None = None
+    ) -> None:
         """Store KV cache for a token sequence.
 
         Args:
             tokens: Full token sequence from position 0.
             skip_leading: Leading tokens already cached (from a prior
                 lookup); the stack skips storing them.
+            trace_span: See `lookup`.
         """
 
     @abc.abstractmethod
-    async def retrieve(self, tokens: list[int]) -> int:
+    async def retrieve(self, tokens: list[int], trace_span: Span | None = None) -> int:
         """Read cached KV data for a token sequence (the read path).
 
         Args:
             tokens: Full token sequence from position 0.
+            trace_span: See `lookup`.
 
         Returns:
             Number of leading tokens whose KV data was retrieved.

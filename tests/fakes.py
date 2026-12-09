@@ -39,14 +39,14 @@ class FakeKVStack(KVStack):
     async def start(self) -> None:
         self.started = True
 
-    async def lookup(self, tokens: list[int]) -> int:
+    async def lookup(self, tokens: list[int], trace_span=None) -> int:  # noqa: ARG002
         hit = self._hit_length(tokens)
         self.stats.lookups += 1
         self.stats.lookup_tokens += len(tokens)
         self.stats.hit_tokens += hit
         return hit
 
-    async def store(self, tokens: list[int], skip_leading: int = 0) -> None:
+    async def store(self, tokens: list[int], skip_leading: int = 0, trace_span=None) -> None:  # noqa: ARG002
         for k in range(self._chunk_size, len(tokens) + 1, self._chunk_size):
             self._prefixes.add(tuple(tokens[:k]))
         self.stats.stores += 1
@@ -69,7 +69,7 @@ class FakeKVStack(KVStack):
     def usage_info(self) -> dict:
         return {"FakeBackend": {"usage_bytes": len(self._prefixes), "keys": len(self._prefixes)}}
 
-    async def retrieve(self, tokens: list[int]) -> int:
+    async def retrieve(self, tokens: list[int], trace_span=None) -> int:  # noqa: ARG002
         hit = self._hit_length(tokens)
         self.stats.retrieves += 1
         self.stats.retrieved_tokens += hit
